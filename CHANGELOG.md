@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- Dashboard power flow card read battery charging as discharging (`invert_state: true` on `sensor.alphaess_power_battery`, which is already negative when charging), so the home figure showed grid import plus charge power instead of the real house load
+
 ## [1.4.0] - 2026-10-22
 
 ### Added

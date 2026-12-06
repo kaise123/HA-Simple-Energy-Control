@@ -145,7 +145,7 @@ views:
               battery:
                 entity: sensor.alphaess_power_battery
                 state_of_charge: sensor.alphaess_soc_battery
-                invert_state: true
+                invert_state: false
               grid:
                 entity: sensor.alphaess_power_grid
                 invert_state: false
