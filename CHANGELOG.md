@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- `input_number.amber_soak_min_dwell`: minimum time (minutes) the solar soak pre-export window holds on or off before it may switch again
+- Pre-export window diagnostics on `sensor.amber_negative_export_forecast_12h` (`clearing_price`, `needed_min`, `qualifying_min`, `selected_intervals`, `cutoff`, `time_pressure`, `eligible`, `dwell_remaining_s`), shown in the debug dashboard's Solar Soak Inspector and the solar soak card
+- `soak_clearing_price` and `neg_feed_in_block` in the engine event and `sensor.amber_engine_decision` inputs
+
+### Changed
+- Solar soak sells in the highest-priced intervals before the cutoff instead of one contiguous best-average window, which could run past an evening tariff step (e.g. a 21:00 drop below the minimum price) and stop well short of the target. It enters at the clearing price, exits below clearing − price hysteresis, and holds each state for the minimum dwell. The sensor is now trigger-based (same entity ID)
+- Negative import only starts while the battery is below 98% SOC and ends once it is full, so it no longer alternates with curtailment (and toggles PV) when the battery is already full
+- The grid export limit is also set to 0 during negative import and whenever feed-in is negative (held until feed-in reaches the price hysteresis), not only while curtailed
+- Notifications are only sent when the inverter's mode, PV switch or curtailment changes (plus inverter offline/reconnect and the master switch), not for transitions such as Export Tier 1 → Solar Soak
+
 ### Fixed
 - Dashboard power flow card read battery charging as discharging (`invert_state: true` on `sensor.alphaess_power_battery`, which is already negative when charging), so the home figure showed grid import plus charge power instead of the real house load
 

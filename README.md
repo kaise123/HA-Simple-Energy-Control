@@ -9,14 +9,14 @@ It is set up for AlphaESS (local Modbus) and Amber Electric, but the logic is pl
 ## Features
 
 * **Tiered export and import rules.** Up to three export tiers and two import tiers, each with its own SOC and price threshold. For example: export at 20c/kWh when the battery is above 80%, but only at 100c/kWh when it is above 30%.
-* **Predictive solar soak.** When Solcast forecasts more solar than the house will use, the battery is pre-exported overnight or early morning, in the best-paying window, down to a calculated target SOC. That leaves room to soak up the midday solar instead of exporting it at a negative price.
-* **Negative feed-in curtailment.** When the battery is full and feed-in drops to or below your threshold, exports are stopped (grid export limit set to 0) until the price recovers.
-* **Negative import price.** When the import price drops to or below your threshold, PV is switched off and the inverter draws from the grid (Mode 7), so you are paid to consume.
+* **Predictive solar soak.** When Solcast forecasts more solar than the house will use, the battery is pre-exported down to a calculated target SOC in the best-paying intervals before the morning cutoff (evening peak and morning peak, not one fixed block), with a price band and minimum dwell so it does not toggle as prices move. That leaves room to soak up the midday solar instead of exporting it at a negative price.
+* **Negative feed-in curtailment.** When the battery is full and feed-in drops to or below your threshold, exports are stopped (grid export limit set to 0) until the price recovers. Exports are also blocked whenever feed-in is negative.
+* **Negative import price.** When the import price drops to or below your threshold, PV is switched off and the inverter draws from the grid (Mode 7) while the battery has room, so you are paid to consume.
 * **Grid charging.** When import is cheap and the battery is low, the battery force-charges from the grid at full power (Mode 6).
 * **Predictive holds.** Looks 12 hours ahead in Amber's forecast and holds off exporting (or charging) when a clearly better price is coming, unless the live price is already extreme.
 * **Hysteresis and safeguards.** Separate price and SOC buffers stop the system flapping near a threshold, and an export SOC guard sets a hard floor for discharging.
 * **Explains every decision.** Each engine run publishes `sensor.amber_engine_decision`, which records what was chosen, the values used, and for every rule whether it was chosen, held by hysteresis, outranked, blocked or not met, with each condition it checked.
-* **Notifications.** One push notification per state change, with the relevant price and SOC.
+* **Notifications.** One push notification per change in what the inverter is doing (mode, PV switch or curtailment), with the relevant price and SOC.
 * **Dashboards.** A daily-use dashboard and a diagnostics dashboard (see [Dashboards](#dashboards)).
 
 ---
@@ -37,7 +37,7 @@ It is set up for AlphaESS (local Modbus) and Amber Electric, but the logic is pl
    - `sensor.alphaess_soc_battery`, `sensor.alphaess_battery_full`, `sensor.alphaess_inverter_work_mode`
    - `input_select.alphaess_helper_dispatch_mode`, `input_number.alphaess_helper_dispatch_duration`, `input_boolean.alphaess_helper_dispatch`, `timer.alphaess_helper_dispatch_timer`
    - `input_boolean.alphaess_helper_dispatch_pv_switch` (turned off during negative import)
-   - `input_number.alphaess_helper_max_feed_to_grid` (set to 0 during curtailment)
+   - `input_number.alphaess_helper_max_feed_to_grid` (set to 0 during curtailment, negative import, and whenever feed-in is negative)
    - `input_button.alphaess_helper_dispatch_reset_full`
 
 4. **A home energy monitor** such as a Shelly EM: `sensor.shelly_ct1_energy` (kWh, for the 7-day daytime load average) and `sensor.shelly_ct1_power` (W, for the dashboard).
@@ -164,8 +164,8 @@ The engine re-evaluates on every price, SOC or forecast change, whenever a setti
 ### Solar soak
 
 1. At 00:01, 06:00 and 16:05 (and whenever a soak setting changes), the package works out a **soak target SOC**: the solar it expects to reach the battery (Solcast P10 × your forecast weight, minus your 7-day average daytime house load) is converted to battery percentage and subtracted from your maximum target SOC, within your minimum floor.
-2. If the battery is above that target, it looks for the best-paying window to discharge in before 10:30, or before feed-in is forecast to drop to your curtailment price if that is earlier, allowing enough time at your inverter's power.
-3. In that window, and only while feed-in is at or above your minimum pre-export price, it discharges at Maximise Output (Mode 4) until the target is reached, then marks soak as done for the day.
+2. If the battery is above that target, it works out how long it needs to discharge at your inverter's power (plus 15 minutes), then ranks every interval before the cutoff (10:30, or when feed-in is forecast to drop to your curtailment price if that is earlier) by feed-in price, ignoring any below your minimum pre-export price. It takes the best-paying intervals until the time is covered; the lowest of those is the **clearing price**. If there isn't enough qualifying time, it sells whenever feed-in is above the minimum.
+3. It discharges at Maximise Output (Mode 4) whenever live feed-in reaches the clearing price, and keeps going until feed-in drops below the clearing price minus the price buffer. Each start or stop is held for the **minimum dwell** (15 minutes suggested) so 5-minute price swings don't toggle it, except that a price at or above clearing plus the buffer restarts it immediately and a drop below the minimum price stops it. When the target is reached, soak is marked as done for the day.
 
 ### Curtailment
 
@@ -173,7 +173,11 @@ When the battery is full and feed-in is at or below your curtailment price, the 
 
 ### Negative import
 
-When import is at or below your negative-import price, PV is switched off and the inverter charges from the grid at Maximise Consumption (Mode 7). PV is switched back on when the price recovers.
+When import is at or below your negative-import price, PV is switched off, the grid export limit is set to 0 and the inverter charges from the grid at Maximise Consumption (Mode 7). It only starts while the battery is below 98% and stops once it is full, when curtailment takes over. PV is switched back on when the price recovers.
+
+### Negative feed-in
+
+Whenever feed-in is negative and the battery is not discharging, the grid export limit is set to 0 even if the battery is not yet full, so solar beyond what the battery can take is not exported at a loss. The limit returns to 100% once feed-in reaches the price buffer.
 
 ### Predictive holds
 

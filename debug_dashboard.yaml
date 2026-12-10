@@ -196,7 +196,7 @@ views:
               - entity: input_boolean.alphaess_helper_dispatch_pv_switch
                 name: PV Switch (off during negative import)
               - entity: input_number.alphaess_helper_max_feed_to_grid
-                name: Max Feed-to-Grid (0 while curtailed)
+                name: Max Feed-to-Grid (0 while curtailed, grid drawing or feed-in negative)
               - type: section
                 label: Automations (last triggered)
               - entity: automation.amber_energy_dispatch_optimization_tiered
@@ -217,6 +217,8 @@ views:
                 name: SOC hysteresis (%)
               - entity: input_number.amber_export_min_soc_guard
                 name: Export SOC guard (%)
+              - entity: input_number.amber_soak_min_dwell
+                name: Solar soak min dwell (min)
 
       # --- SOLAR SOAK INSPECTOR ---
       - type: grid
@@ -268,11 +270,30 @@ views:
               {%- set cap = states('input_number.amber_battery_capacity') | float(0) %}
 
               - **Battery SOC:** {{ soc }}% → target {{ final | int }}% ({{ [soc - final, 0] | max | round(1) }}% / {{ ([soc - final, 0] | max / 100 * cap) | round(2) }} kWh left to pre-export)
-              - **Pre-export window sensor:** {{ states('sensor.amber_negative_export_forecast_12h') }}{{ ' (latched while soaking)' if 'Solar Soak' in states('input_text.amber_active_tier_status') else '' }}
+              - **Pre-export window sensor:** {{ states('sensor.amber_negative_export_forecast_12h') }} (changed {{ relative_time(states.sensor.amber_negative_export_forecast_12h.last_changed) if states.sensor.amber_negative_export_forecast_12h else '?' }} ago)
               - **Completed today:** {{ 'yes' if is_state('input_boolean.amber_solar_soak_completed_today', 'on') else 'no' }}
               {%- if soak %}
               - **Engine verdict:** {{ soak[0].summary }}
               {%- endif %}
+
+              #### Interval selection
+              {%- set w = 'sensor.amber_negative_export_forecast_12h' -%}
+              {%- set hyst = states('input_number.amber_price_hysteresis') | float(0) -%}
+              {%- set clr = state_attr(w, 'clearing_price') | float(0) %}
+
+              <small>Sells in the best-paying intervals before the cutoff. Enters when live feed-in reaches the clearing price, stays on until it drops below clearing − hysteresis, and holds each state for the minimum dwell.</small>
+
+              | Step | Value |
+              |---|---|
+              | Eligible (surplus, not done) | {{ 'yes' if state_attr(w, 'eligible') else 'no' }} |
+              | Discharge time needed (incl. 15 min buffer) | {{ state_attr(w, 'needed_min') }} min |
+              | Time at or above {{ states('input_number.amber_soak_min_pre_export_price') | int }}c before cutoff | {{ state_attr(w, 'qualifying_min') }} min |
+              | Cutoff | {{ as_datetime(state_attr(w, 'cutoff')) | as_local | as_timestamp | timestamp_custom('%a %H:%M') if state_attr(w, 'cutoff') else '—' }} |
+              | Intervals selected | {{ state_attr(w, 'selected_intervals') }} |
+              | Time pressure (sell every qualifying interval) | {{ 'yes' if state_attr(w, 'time_pressure') else 'no' }} |
+              | Clearing price · enter at / stay above | **{{ clr | round(1) }}c** / {{ (clr - hyst) | round(1) }}c |
+              | Live feed-in | {{ state_attr(w, 'live_price') }}c |
+              | Dwell remaining | {{ state_attr(w, 'dwell_remaining_s') | int(0) }} s of {{ states('input_number.amber_soak_min_dwell') | int(0) }} min |
 
       # --- TELEMETRY ---
       - type: grid

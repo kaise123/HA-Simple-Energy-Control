@@ -379,7 +379,7 @@ views:
               {%- set r = rules | selectattr('key', 'eq', 'neg_import') | first | default(none) -%}
               Charge the battery from the grid when power is cheap.
 
-              {{ icons[r.state] if r else '⚪' }} **Negative import** (highest priority): import at or below **{{ states('input_number.amber_negative_import_price_threshold') | int }}c** turns PV off and draws from the grid (Mode 7)<br><small>{{ r.summary if r else '' }}</small>
+              {{ icons[r.state] if r else '⚪' }} **Negative import** (highest priority): import at or below **{{ states('input_number.amber_negative_import_price_threshold') | int }}c** turns PV off and draws from the grid (Mode 7) while the battery is below 98% (held until full)<br><small>{{ r.summary if r else '' }}</small>
               {% for i in [1, 2] -%}
               {%- set r = rules | selectattr('key', 'eq', 'import_' ~ i) | first | default(none) %}
 
@@ -422,9 +422,11 @@ views:
               {%- set icons = {'active': '🟢', 'active_hysteresis': '🟡', 'outranked': '🔵', 'held': '🟠', 'not_met': '⚪', 'disabled': '⚫', 'armed': '🟣', 'holding': '🛑', 'pass': '✅'} -%}
               {%- set soak = rules | selectattr('key', 'eq', 'solar_soak') | first | default(none) -%}
               {%- set curt = rules | selectattr('key', 'eq', 'curtailed') | first | default(none) -%}
-              {{ icons[soak.state] if soak else '⚪' }} **Solar Soak:** before a low-price solar day, pre-export down to **{{ states('sensor.amber_solar_soak_target_soc') | int(0) }}%** (never below **{{ states('input_number.amber_soak_min_soc') | int }}%**) while feed-in is at or above **{{ states('input_number.amber_soak_min_pre_export_price') | int }}c**. {{ 'Done for today.' if is_state('input_boolean.amber_solar_soak_completed_today', 'on') else '' }}<br><small>{{ soak.summary if soak else '' }}</small>
+              {%- set w = 'sensor.amber_negative_export_forecast_12h' -%}
+              {%- set clr = state_attr(w, 'clearing_price') %}
+              {{ icons[soak.state] if soak else '⚪' }} **Solar Soak:** before a low-price solar day, pre-export down to **{{ states('sensor.amber_solar_soak_target_soc') | int(0) }}%** (never below **{{ states('input_number.amber_soak_min_soc') | int }}%**) in the best-paying intervals before the cutoff, never below **{{ states('input_number.amber_soak_min_pre_export_price') | int }}c**.{% if state_attr(w, 'eligible') and clr is not none %} Selling now at or above **{{ clr | float(0) | round(1) }}c** ({{ state_attr(w, 'needed_min') }} min needed of {{ state_attr(w, 'qualifying_min') }} min available).{% endif %} {{ 'Done for today.' if is_state('input_boolean.amber_solar_soak_completed_today', 'on') else '' }}<br><small>{{ soak.summary if soak else '' }}</small>
 
-              {{ icons[curt.state] if curt else '⚪' }} **Curtailment:** when the battery is full and feed-in is at or below **{{ states('input_number.amber_curtailment_price_threshold') | int }}c**, stop exporting until feed-in recovers by the price hysteresis.<br><small>{{ curt.summary if curt else '' }}</small>
+              {{ icons[curt.state] if curt else '⚪' }} **Curtailment:** when the battery is full and feed-in is at or below **{{ states('input_number.amber_curtailment_price_threshold') | int }}c**, stop exporting until feed-in recovers by the price hysteresis. Exports are also blocked whenever feed-in is negative.<br><small>{{ curt.summary if curt else '' }}</small>
           - type: entities
             entities:
               - type: section
@@ -433,6 +435,8 @@ views:
                 name: Enabled
               - entity: input_number.amber_soak_min_pre_export_price
                 name: Min feed-in to pre-export (c/kWh)
+              - entity: input_number.amber_soak_min_dwell
+                name: Minimum on/off dwell (min)
               - entity: sensor.amber_solar_soak_target_soc
                 name: Today's target SOC
               - entity: sensor.amber_negative_export_forecast_12h

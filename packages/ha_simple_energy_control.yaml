@@ -245,87 +245,134 @@ template:
           {% set days = days if days > 0.5 else 1.0 %}
           {{ (change / days) | round(2) }}
 
-      # Detects optimal discharge window for Solar Soak by finding the highest average
-      # feed-in tariff block before solar generation ramp-up or forecasted negative prices.
-      # Features 24-hour horizon, surplus-driven pre-export, and session latching to prevent flapping.
+  # Solar Soak pre-export window. Sells the surplus above the soak target in the best-paying
+  # intervals before the cutoff (10:30, or the first price at/below the curtailment threshold from
+  # 06:00) rather than one contiguous block, which could run past an evening tariff step and stop
+  # short of the target. Trigger-based so the state and its diagnostics share one calculation.
+  # Anti-flap: enters at the clearing price, stays on until feed-in falls below clearing − price
+  # hysteresis, and holds either state for the minimum dwell. Hard stops (done today, no surplus,
+  # feed-in below the minimum pre-export price − hysteresis) and a price at or above
+  # clearing + hysteresis bypass the dwell.
+  - trigger:
+      - platform: time_pattern
+        minutes: "/1"
+      - platform: state
+        entity_id:
+          - sensor.amber_express_home_feed_in_price   # ← update if your site name differs
+          - sensor.alphaess_soc_battery
+          - sensor.amber_solar_soak_target_soc
+          - input_boolean.amber_solar_soak_completed_today
+          - input_number.amber_soak_min_pre_export_price
+          - input_number.amber_soak_min_dwell
+          - input_number.amber_price_hysteresis
+          - input_number.amber_curtailment_price_threshold
+      - platform: homeassistant
+        event: start
+      - platform: event
+        event_type: event_template_reloaded
+    action:
+      - variables:
+          plan: >
+            {#- now() returns a new value on every call, so capture it once for consistent comparisons -#}
+            {%- set t_now = now() -%}
+            {%- set now_ts = as_timestamp(t_now) -%}
+            {%- set fcast = state_attr('sensor.amber_express_home_feed_in_price', 'forecast') or [] -%}
+            {%- set live = (states('sensor.amber_express_home_feed_in_price') | float(0)) * 100 -%}
+            {%- set thresh = states('input_number.amber_curtailment_price_threshold') | float(0) -%}
+            {%- set min_p = states('input_number.amber_soak_min_pre_export_price') | float(0) -%}
+            {%- set hyst = states('input_number.amber_price_hysteresis') | float(0) -%}
+            {%- set soc = states('sensor.alphaess_soc_battery') | float(0) -%}
+            {%- set target = states('sensor.amber_solar_soak_target_soc') | float(0) -%}
+            {%- set max_target = states('input_number.amber_soak_max_target_soc') | float(100) -%}
+            {%- set min_soak = states('input_number.amber_soak_min_soc') | float(50) -%}
+            {%- set cap = states('input_number.amber_battery_capacity') | float(40) -%}
+            {%- set kw = states('input_number.amber_inverter_power') | float(5) -%}
+            {%- set soc_h = states('input_number.amber_soc_hysteresis') | float(5) -%}
+            {%- set dwell = states('input_number.amber_soak_min_dwell') | float(15) * 60 -%}
+            {%- set me = states.sensor.amber_negative_export_forecast_12h -%}
+            {%- set was_on = me is not none and me.state == 'on' -%}
+            {%- set since = (now_ts - as_timestamp(me.last_changed)) if me is not none else 999999 -%}
+            {%- set done = is_state('input_boolean.amber_solar_soak_completed_today', 'on') -%}
+            {#- 1. Is there surplus to pre-export? (latched by this sensor's own state) -#}
+            {%- set to_dis = soc - target -%}
+            {%- set surplus = target < max_target and soc > min_soak
+                 and ((was_on and to_dis > 0) or (not was_on and to_dis >= soc_h)) -%}
+            {%- set secs_needed = ((to_dis / 100.0) * cap / kw + 0.25) * 3600 if kw > 0 else 0 -%}
+            {#- 2. Cutoff: 10:30 (next occurrence), or the first price at/below the curtailment threshold from 06:00 -#}
+            {%- set t1030 = today_at('10:30') -%}
+            {%- set default_cut = as_timestamp(t1030 if t_now < t1030 else t1030 + timedelta(days=1)) -%}
+            {%- set p = namespace(items=[], t_neg=none) -%}
+            {%- for item in fcast -%}
+              {%- set ts = as_timestamp(item.time, none) -%}
+              {%- if ts is not none and ts > now_ts and ts < default_cut -%}
+                {%- set price = (item.value | float(0)) * 100 -%}
+                {%- set p.items = p.items + [[ts, price]] -%}
+                {%- if p.t_neg is none and ts >= default_cut - 16200 and price <= thresh -%}{%- set p.t_neg = ts -%}{%- endif -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {%- set cutoff = p.t_neg if p.t_neg is not none else default_cut -%}
+            {#- 3. Intervals before the cutoff: the live interval, then each forecast item. Amber sends 5-min items
+                   for the first hour and 30-min items after, so each lasts until the next one starts (max 30 min). -#}
+            {%- set starts = [[now_ts, live]] + (p.items | selectattr(0, 'lt', cutoff) | list) -%}
+            {%- set c = namespace(cands=[], qual=0) -%}
+            {%- for s in starts -%}
+              {%- set end = starts[loop.index][0] if not loop.last else cutoff -%}
+              {%- set dur = [[end, cutoff] | min - s[0], 1800] | min -%}
+              {%- if dur > 0 and s[1] >= min_p -%}
+                {%- set c.cands = c.cands + [{'p': s[1], 'd': dur}] -%}
+                {%- set c.qual = c.qual + dur -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {#- 4. Clearing price: take the best-paying intervals until the discharge time is covered -#}
+            {%- set a = namespace(secs=0, clearing=min_p, n=0) -%}
+            {%- for x in c.cands | sort(attribute='p', reverse=true) if a.secs < secs_needed -%}
+              {%- set a.secs = a.secs + x.d -%}
+              {%- set a.clearing = x.p -%}
+              {%- set a.n = a.n + 1 -%}
+            {%- endfor -%}
+            {%- set pressure = c.qual <= secs_needed -%}
+            {%- set clearing = min_p if pressure else a.clearing -%}
+            {#- 5. State with anti-flap: enter at the clearing price, stay until it falls below clearing − hysteresis,
+                   and hold either state for the minimum dwell. Hard stops and a strong price bypass the dwell. -#}
+            {%- set eligible = not done and surplus and cap > 0 and kw > 0 and c.cands | count > 0 -%}
+            {%- set floor_hit = live < min_p - hyst -%}
+            {%- set enter = live >= clearing and live >= min_p -%}
+            {%- set stay = live >= clearing - hyst and not floor_hit -%}
+            {%- set dwell_left = [dwell - since, 0] | max -%}
+            {%- if not eligible or (was_on and floor_hit) -%}
+              {%- set st = 'off' -%}
+            {%- elif dwell_left > 0 -%}
+              {%- set st = 'on' if was_on or (live >= clearing + hyst and live >= min_p) else 'off' -%}
+            {%- else -%}
+              {%- set st = 'on' if (stay if was_on else enter) else 'off' -%}
+            {%- endif -%}
+            {{ {'state': st, 'clearing_price': clearing | round(2), 'live_price': live | round(2),
+                'needed_min': (secs_needed / 60) | round(0) | int if eligible else 0,
+                'qualifying_min': (c.qual / 60) | round(0) | int, 'selected': a.n,
+                'cutoff': cutoff | timestamp_local, 'time_pressure': pressure and eligible,
+                'eligible': eligible, 'dwell_remaining_s': dwell_left | round(0) | int} }}
+    sensor:
       - name: "Amber Negative Export Forecast 12h"
         unique_id: amber_negative_export_forecast_12h
         icon: mdi:alert-circle-outline
         availability: >
           {{ has_value('sensor.alphaess_soc_battery') and
              state_attr('sensor.amber_express_home_feed_in_price', 'forecast') is not none }}
-        state: >
-          {# now() returns a new value on every call, so capture it once for consistent comparisons #}
-          {% set t_now = now() %}
-          {% set now_ts = as_timestamp(t_now) %}
-          {% set fcast = state_attr('sensor.amber_express_home_feed_in_price', 'forecast') or [] %}
-          {% set thresh = states('input_number.amber_curtailment_price_threshold') | float(0.00) %}
-          {% set min_export_price = states('input_number.amber_soak_min_pre_export_price') | float(0.00) %}
-          {% set current_soc = states('sensor.alphaess_soc_battery') | float(0) %}
-          {% set target_soc = states('sensor.amber_solar_soak_target_soc') | float(0) %}
-          {% set max_target_soc = states('input_number.amber_soak_max_target_soc') | float(100) %}
-          {% set min_soak_soc = states('input_number.amber_soak_min_soc') | float(50) %}
-          {% set batt_cap = states('input_number.amber_battery_capacity') | float(40.0) %}
-          {% set inverter_power = states('input_number.amber_inverter_power') | float(5.0) %}
-          {% set currently_soaking = 'Solar Soak' in states('input_text.amber_active_tier_status') %}
-          {% set completed_today = is_state('input_boolean.amber_solar_soak_completed_today', 'on') %}
-
-          {# Check if pre-export is needed today #}
-          {% set soc_to_discharge = current_soc - target_soc %}
-          {% set soc_hysteresis = states('input_number.amber_soc_hysteresis') | float(5) %}
-          {% set surplus_predicted = target_soc < max_target_soc and current_soc > min_soak_soc and ((currently_soaking and soc_to_discharge > 0) or (not currently_soaking and soc_to_discharge >= soc_hysteresis)) %}
-
-          {% if completed_today or not surplus_predicted or batt_cap <= 0 or inverter_power <= 0 %}
-            off
-          {% else %}
-            {# 1. Parse the forecast once into future [timestamp, c/kWh] pairs before the default 10:30 cutoff.
-                  The first price at/below the curtailment threshold from 06:00 onwards becomes an earlier cutoff. #}
-            {% set today_1030 = today_at("10:30") %}
-            {% set default_cutoff_ts = as_timestamp(today_1030 if t_now < today_1030 else (today_1030 + timedelta(days=1))) %}
-            {% set p = namespace(items=[], t_neg=none) %}
-            {% for item in fcast %}
-              {% set ts = as_timestamp(item.time, none) %}
-              {% if ts is not none and ts > now_ts and ts < default_cutoff_ts %}
-                {% set price = (item.value | float(0)) * 100 %}
-                {% set p.items = p.items + [[ts, price]] %}
-                {% if p.t_neg is none and ts >= default_cutoff_ts - 16200 and price <= thresh %}
-                  {% set p.t_neg = ts %}
-                {% endif %}
-              {% endif %}
-            {% endfor %}
-            {% set cutoff_ts = p.t_neg if p.t_neg is not none else default_cutoff_ts %}
-
-            {# 2. Required discharge duration (seconds) including a 15-minute buffer #}
-            {% set secs_needed = ((soc_to_discharge / 100.0) * batt_cap / inverter_power + 0.25) * 3600 %}
-            {% set live_price = (states('sensor.amber_express_home_feed_in_price') | float(0)) * 100 %}
-
-            {# 3. Session latching: if already soaking, stay active until target is achieved or cutoff reached #}
-            {% if currently_soaking %}
-              {% set price_hysteresis = states('input_number.amber_price_hysteresis') | float(0) %}
-              {{ 'on' if live_price >= (min_export_price - price_hysteresis) else 'off' }}
-            {% elif cutoff_ts - now_ts <= secs_needed %}
-              {# Not enough time to wait, start immediately to finish before cutoff #}
-              on
-            {% elif p.items %}
-              {# Scan windows starting now (live price) or at each forecast interval that finish before the
-                 cutoff; start when the highest-average window is within 5 minutes #}
-              {% set opt = namespace(best_avg=-999, best_start=none) %}
-              {% for w_start in [now_ts] + (p.items | map(attribute=0) | list) if w_start + secs_needed <= cutoff_ts %}
-                {% set w = namespace(sum=(live_price if w_start == now_ts else 0), count=(1 if w_start == now_ts else 0)) %}
-                {% for it in p.items if it[0] >= w_start and it[0] < w_start + secs_needed %}
-                  {% set w.sum = w.sum + it[1] %}
-                  {% set w.count = w.count + 1 %}
-                {% endfor %}
-                {% if w.count > 0 and w.sum / w.count > opt.best_avg %}
-                  {% set opt.best_avg = w.sum / w.count %}
-                  {% set opt.best_start = w_start %}
-                {% endif %}
-              {% endfor %}
-              {{ 'on' if opt.best_start is not none and now_ts >= opt.best_start - 300 else 'off' }}
-            {% else %}
-              off
-            {% endif %}
-          {% endif %}
+        state: "{{ plan.state }}"
+        attributes:
+          # Lowest feed-in price among the intervals chosen to cover the discharge (c/kWh)
+          clearing_price: "{{ plan.clearing_price }}"
+          live_price: "{{ plan.live_price }}"
+          # Discharge time needed to reach the soak target, incl. a 15-minute buffer
+          needed_min: "{{ plan.needed_min }}"
+          # Time before the cutoff priced at or above the minimum pre-export price
+          qualifying_min: "{{ plan.qualifying_min }}"
+          selected_intervals: "{{ plan.selected }}"
+          cutoff: "{{ plan.cutoff }}"
+          # True when every qualifying interval is needed: sells whenever feed-in is above the minimum
+          time_pressure: "{{ plan.time_pressure }}"
+          eligible: "{{ plan.eligible }}"
+          dwell_remaining_s: "{{ plan.dwell_remaining_s }}"
 
   - trigger:
       # Freeze the target SOC calculation to specific times (midnight, 6AM, 4:05PM)
@@ -424,7 +471,8 @@ template:
                 'hysteresis': d.hysteresis, 'soc_hysteresis': d.soc_hysteresis,
                 'export_guard': d.export_guard, 'soak_target_soc': d.soak_target_soc,
                 'soak_min_soc': d.soak_min_soc, 'battery_full': d.battery_full,
-                'soak_window': d.soak_window, 'soak_done': d.soak_done,
+                'soak_window': d.soak_window, 'soak_clearing_price': d.soak_clearing_price,
+                'neg_feed_in_block': d.neg_feed_in_block, 'soak_done': d.soak_done,
                 'max_export_forecast': d.max_export_forecast,
                 'min_import_forecast': d.min_import_forecast, 'was_active': d.was} }}
           targets: >
@@ -536,6 +584,7 @@ template:
             {%- set thr = states('input_number.amber_negative_import_price_threshold') | float(0) -%}
             {{- flag(ns, 'Toggle', on, 'Negative import ' ~ ('enabled' if on else 'disabled')) -}}
             {{- cmp(ns, 'Import price', imp, 'c', '≤', thr, '≤', thr + h) -}}
+            {{- cmp(ns, 'Battery room', soc, '%', '<', 98, '<', 100) -}}
             {{- rule(ns, 'neg_import', 3, on, d.neg_import, d.neg_import_raw, []) -}}
 
             {#- 4. Curtailment -#}
@@ -564,7 +613,9 @@ template:
             {{- flag(ns, 'Not curtailed', not d.curtailed, 'Curtailment ' ~ ('active' if d.curtailed else 'inactive')) -}}
             {{- flag(ns, 'No export hold', not d.pred_exp_active, 'Predictive export hold ' ~ ('armed' if d.pred_exp_active else 'inactive'), false) -}}
             {{- flag(ns, 'Toggle', on, 'Solar soak ' ~ ('enabled' if on else 'disabled')) -}}
-            {{- flag(ns, 'Pre-export window', d.soak_window, 'Pre-export window sensor ' ~ ('on' if d.soak_window else 'off')) -}}
+            {%- set clr = d.soak_clearing_price | float(none) -%}
+            {{- flag(ns, 'Pre-export window', d.soak_window, 'Pre-export window sensor ' ~ ('on' if d.soak_window else 'off')
+                 ~ (' · selling at or above ' ~ f(clr) ~ 'c' if clr is not none else '')) -}}
             {{- flag(ns, 'Not done today', not d.soak_done, 'Soak ' ~ ('already completed today' if d.soak_done else 'not yet completed today')) -}}
             {{- cmp(ns, 'Feed-in', exp, 'c', '≥', min_p, '≥', min_p - h) -}}
             {{- cmp(ns, 'SOC above floor', soc, '%', '>', floor_soc, '>', floor_soc) -}}
@@ -839,6 +890,16 @@ input_number:
     mode: box
     unit_of_measurement: "c/kWh"
 
+  # Minimum time the pre-export window holds on or off before it may switch again, so the
+  # highest-price interval selection does not toggle as 5-minute prices fluctuate (15 suggested)
+  amber_soak_min_dwell:
+    name: Solar Soak Minimum Dwell
+    min: 0
+    max: 60
+    step: 1
+    mode: box
+    unit_of_measurement: "min"
+
   # Feed-in price below which solar export curtailment is triggered
   amber_curtailment_price_threshold:
     name: Curtailment Feed-in Price Threshold
@@ -1103,6 +1164,7 @@ automation:
           - input_number.amber_soak_min_soc
           - input_number.amber_soak_forecast_weight
           - input_number.amber_soak_min_pre_export_price
+          - input_number.amber_soak_min_dwell
           - input_number.amber_curtailment_price_threshold
 
       # Periodic safety check & keep-alive refresh — fires every 15 min.
@@ -1206,11 +1268,15 @@ automation:
                and import_price > states('input_number.amber_import_absolute_override') | float(-99) }}
 
           # 4.5 Negative Import Price (Highest Priority)
+          # Only while the battery has room: entry below 98% SOC, held until 100%. Once full, drawing
+          # from the grid only covers house load, and curtailment (PV on, feed limit 0) takes over.
           neg_import_active: >
-            {{ is_state('input_boolean.amber_negative_import_enabled', 'on') and (
-              (currently_neg_import and import_price <= (states('input_number.amber_negative_import_price_threshold')|float(0) + hysteresis))
+            {{ is_state('input_boolean.amber_negative_import_enabled', 'on') and soc >= 0 and (
+              (currently_neg_import and soc < 100
+               and import_price <= (states('input_number.amber_negative_import_price_threshold')|float(0) + hysteresis))
               or
-              (not currently_neg_import and import_price <= states('input_number.amber_negative_import_price_threshold')|float(0))
+              (not currently_neg_import and soc < 98
+               and import_price <= states('input_number.amber_negative_import_price_threshold')|float(0))
             ) }}
 
           # 5. Solar Soak Pre-Export Logic
@@ -1347,6 +1413,7 @@ automation:
           # (shows when negative import or curtailment is held by its exit hysteresis).
           neg_import_raw: >
             {{ is_state('input_boolean.amber_negative_import_enabled', 'on')
+               and soc >= 0 and soc < 98
                and import_price <= states('input_number.amber_negative_import_price_threshold')|float(0) }}
 
           curtailment_raw: >
@@ -1399,7 +1466,16 @@ automation:
             {%- elif active_action in ['import_1', 'import_2'] -%} Optimise Consumption (6)
             {%- else -%} Normal Mode (5) {%- endif -%}
           mode_ok: "{{ is_state('input_select.alphaess_helper_dispatch_mode', target_mode) }}"
-          target_feed_to_grid: "{{ 0 if active_action == 'curtailed' else 100 }}"
+          # Block exports whenever feed-in is negative, not only while curtailed (the battery may still
+          # have room, so PV beyond its charge rate would otherwise export at a loss). Once blocked, the
+          # limit is held until feed-in reaches the price hysteresis, so the Modbus write does not flip
+          # every 5 minutes around 0c. Never applied while discharging (Mode 4).
+          neg_feed_in_block: >
+            {{ target_mode != 'Maximise Output (4)' and (
+                 export_price < 0
+                 or (states('input_number.alphaess_helper_max_feed_to_grid') | float(-1) == 0 and export_price < hysteresis)
+               ) }}
+          target_feed_to_grid: "{{ 0 if active_action in ['curtailed', 'neg_import'] or neg_feed_in_block else 100 }}"
 
       # --- PUBLISH DECISION ---
       # Snapshot of this run's inputs and rule results, captured by sensor.amber_engine_decision so
@@ -1429,6 +1505,8 @@ automation:
           soak_min_soc: "{{ soak_min_soc }}"
           battery_full: "{{ is_state('sensor.alphaess_battery_full', ['true', 'True', 'on']) }}"
           soak_window: "{{ is_state('sensor.amber_negative_export_forecast_12h', 'on') }}"
+          soak_clearing_price: "{{ state_attr('sensor.amber_negative_export_forecast_12h', 'clearing_price') }}"
+          neg_feed_in_block: "{{ neg_feed_in_block }}"
           soak_done: "{{ is_state('input_boolean.amber_solar_soak_completed_today', 'on') }}"
           max_export_forecast: "{{ states('sensor.amber_max_export_forecast_12h') | float(0) }}"
           min_import_forecast: "{{ states('sensor.amber_min_import_forecast_12h') | float(0) }}"
@@ -1580,10 +1658,23 @@ automation:
               entity_id: input_boolean.amber_solar_soak_completed_today
 
       # --- UNIFIED NOTIFICATION MANAGER ---
-      # Fires a context-aware push notification exactly once on every state transition.
+      # Fires a context-aware push notification once per state transition that changes what the
+      # inverter is doing (mode, PV switch or curtailment feed limit), e.g. not Tier 1 → Solar Soak
+      # (both Mode 4) or Idle → a predictive hold (both Normal). Inverter offline/reconnect and the
+      # master switch always notify. The status helper above is still updated on every transition.
       - if:
           - condition: template
-            value_template: "{{ current_status != new_status_text }}"
+            value_template: >
+              {%- set s = current_status -%}
+              {%- set prev = [4 if s is search('Exporting|Solar Soak') else 6 if 'Importing' in s else 7 if 'Grid Drawing' in s else 5,
+                              'Grid Drawing' in s, s is search('Solar Curtailed|Grid Drawing')] -%}
+              {%- set new = [4 if target_mode == 'Maximise Output (4)' else 6 if target_mode == 'Optimise Consumption (6)'
+                               else 7 if target_mode == 'Maximise Consumption (7)' else 5,
+                             active_action == 'neg_import', active_action in ['curtailed', 'neg_import']] -%}
+              {{ current_status != new_status_text and (
+                   prev != new
+                   or active_action in ['inverter_offline', 'disabled']
+                   or s is search('Inverter Offline|Automation Disabled')) }}
         then:
           - service: notify.mobile_app_phone   # ← update to your device
             data:
