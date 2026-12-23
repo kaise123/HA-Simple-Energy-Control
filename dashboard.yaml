@@ -15,8 +15,15 @@ views:
           - type: heading
             heading: Status
             icon: mdi:information-outline
+            badges:
+              # When the engine last ran
+              - type: entity
+                entity: sensor.amber_engine_decision
+                icon: mdi:clock-check-outline
+                show_state: true
+                state_content: last_updated
 
-          # Inverter offline banner
+          # Problem banners: hidden while everything is working
           - type: markdown
             visibility:
               - condition: state
@@ -24,26 +31,48 @@ views:
                 state: "off"
             content: |
               <ha-alert alert-type="error" title="Inverter offline / Modbus error">Automated charging, exporting and curtailment are paused until communication returns.</ha-alert>
+          - type: markdown
+            visibility:
+              - condition: or
+                conditions:
+                  - condition: state
+                    entity: sensor.amber_express_home_general_price
+                    state: [unavailable, unknown]
+                  - condition: state
+                    entity: sensor.amber_express_home_feed_in_price
+                    state: [unavailable, unknown]
+            content: |
+              <ha-alert alert-type="warning" title="Amber prices unavailable">Rules that need the missing price are paused. An export block that is already on stays on until the price returns.</ha-alert>
 
           # What the engine is doing and why (from sensor.amber_engine_decision)
           - type: markdown
             content: |
-              {%- set rules = state_attr('sensor.amber_engine_decision', 'rules') or [] -%}
+              {%- set s = 'sensor.amber_engine_decision' -%}
+              {%- set rules = state_attr(s, 'rules') or [] -%}
               {%- set win = rules | selectattr('state', 'in', ['active', 'active_hysteresis', 'holding']) | list -%}
-              {%- set imp = (states('sensor.amber_express_home_general_price') | float(0) * 100) | round(1) -%}
-              {%- set exp = (states('sensor.amber_express_home_feed_in_price') | float(0) * 100) | round(1) -%}
+              {%- macro cents(entity) -%}
+                {%- set price = states(entity) | float(none) -%}
+                {{- '%.1fc' | format(price * 100) if price is not none else 'unavailable' -}}
+              {%- endmacro -%}
               ## {{ states('input_text.amber_active_tier_status') }}
 
               {% if win -%}
-              {{ '🟡 ' if win[-1].state == 'active_hysteresis' else '' }}**Why:** {{ win[-1].summary | replace('Chosen: ', '') | replace('Chosen, held by hysteresis.', 'still active within the hysteresis buffer.') }}
+              {{ win[0].icon }} **Why:** {{ win[0].summary | replace('Chosen: ', '') | replace('Chosen, held by hysteresis.', 'still active within the hysteresis buffer.') }}
               {%- elif rules -%}
               No rule is met, so the battery runs in normal self-consumption.
+              {%- else -%}
+              Waiting for the engine's first run (within 15 minutes of a restart).
               {%- endif %}
 
-              🔋 **{{ states('sensor.alphaess_soc_battery') }}%** · Import **{{ imp }}c** · Feed-in **{{ exp }}c** · {{ states('input_select.alphaess_helper_dispatch_mode') }}{{ ' (dispatching)' if is_state('input_boolean.alphaess_helper_dispatch', 'on') else '' }}
-              {%- for r in rules if r.state == 'held' %}
+              🔋 **{{ states('sensor.alphaess_soc_battery') }}%** · Import **{{ cents('sensor.amber_express_home_general_price') }}** · Feed-in **{{ cents('sensor.amber_express_home_feed_in_price') }}** · {{ states('input_select.alphaess_helper_dispatch_mode') }}{{ ' (dispatching)' if is_state('input_boolean.alphaess_helper_dispatch', 'on') else '' }}
+              {%- if states('input_number.alphaess_helper_max_feed_to_grid') | float(100) == 0 and states(s) not in ['curtailed', 'neg_import', 'disabled', 'inverter_offline'] %}
+              {%- set release_soc = states('input_number.amber_negative_feed_in_min_soc') | int(0) - states('input_number.amber_soc_hysteresis') | int(0) %}
 
-              🟠 **{{ r.name }}** is met but blocked: {{ r.summary | replace('Met, but blocked by ', '') | replace('Entry met, but blocked: ', '') }}
+              🚫 **Exports blocked** while feed-in is negative, until it reaches **{{ states('input_number.amber_price_hysteresis') | int(0) }}c**{{ ' or the battery drops below **' ~ release_soc ~ '%**' if release_soc > 0 else '' }}.
+              {%- endif %}
+              {%- for r in rules if r.state == 'held' and not (win and win[0].name in r.summary) %}
+
+              {{ r.icon }} **{{ r.name }}** is met but blocked: {{ r.summary | replace('Met, but blocked by ', '') | replace('Entry met, but blocked: ', '') }}
               {%- endfor %}
 
           - type: tile
@@ -55,12 +84,18 @@ views:
             grid_options:
               columns: 12
 
+          # Export rules on the left (blue), import rules on the right (orange), as on the price chart
           - type: heading
             heading: Rules on/off
             heading_style: subtitle
+            icon: mdi:toggle-switch-outline
+            tap_action:
+              action: navigate
+              navigation_path: rules
           - type: tile
             entity: input_boolean.amber_solar_soak_enabled
             name: Solar Soak
+            color: amber
             tap_action:
               action: toggle
             grid_options:
@@ -68,13 +103,7 @@ views:
           - type: tile
             entity: input_boolean.amber_curtailment_enabled
             name: Curtailment
-            tap_action:
-              action: toggle
-            grid_options:
-              columns: 6
-          - type: tile
-            entity: input_boolean.amber_negative_import_enabled
-            name: Negative Import
+            color: red
             tap_action:
               action: toggle
             grid_options:
@@ -82,20 +111,7 @@ views:
           - type: tile
             entity: input_boolean.amber_export_tier_1_enabled
             name: Export Tier 1
-            tap_action:
-              action: toggle
-            grid_options:
-              columns: 6
-          - type: tile
-            entity: input_boolean.amber_export_tier_2_enabled
-            name: Export Tier 2
-            tap_action:
-              action: toggle
-            grid_options:
-              columns: 6
-          - type: tile
-            entity: input_boolean.amber_export_tier_3_enabled
-            name: Export Tier 3
+            color: blue
             tap_action:
               action: toggle
             grid_options:
@@ -103,6 +119,15 @@ views:
           - type: tile
             entity: input_boolean.amber_import_tier_1_enabled
             name: Import Tier 1
+            color: orange
+            tap_action:
+              action: toggle
+            grid_options:
+              columns: 6
+          - type: tile
+            entity: input_boolean.amber_export_tier_2_enabled
+            name: Export Tier 2
+            color: blue
             tap_action:
               action: toggle
             grid_options:
@@ -110,6 +135,23 @@ views:
           - type: tile
             entity: input_boolean.amber_import_tier_2_enabled
             name: Import Tier 2
+            color: orange
+            tap_action:
+              action: toggle
+            grid_options:
+              columns: 6
+          - type: tile
+            entity: input_boolean.amber_export_tier_3_enabled
+            name: Export Tier 3
+            color: blue
+            tap_action:
+              action: toggle
+            grid_options:
+              columns: 6
+          - type: tile
+            entity: input_boolean.amber_negative_import_enabled
+            name: Negative Import
+            color: orange
             tap_action:
               action: toggle
             grid_options:
@@ -117,6 +159,7 @@ views:
           - type: tile
             entity: input_boolean.amber_predictive_export_hold
             name: Export Hold
+            color: purple
             tap_action:
               action: toggle
             grid_options:
@@ -124,6 +167,7 @@ views:
           - type: tile
             entity: input_boolean.amber_predictive_import_hold
             name: Import Hold
+            color: purple
             tap_action:
               action: toggle
             grid_options:
@@ -139,6 +183,7 @@ views:
           - type: custom:power-flow-card-plus
             grid_options:
               columns: 12
+              rows: auto
             entities:
               home:
                 entity: sensor.shelly_ct1_power
@@ -155,41 +200,80 @@ views:
             clickable_entities: true
             display_zero_lines: true
             use_new_flow_rate_model: true
-            w_decimals: 0
-            kw_decimals: 2
+            base_decimals: 0
+            kilo_decimals: 2
+          # Solid = actual price, dashed = Amber's forecast
           - type: custom:apexcharts-card
             grid_options:
               columns: 12
             header:
               show: true
-              title: Amber Price Trends
+              title: Amber prices (last 8 h, next 16 h)
               show_states: true
               colorize_states: true
             graph_span: 24h
             span:
-              start: day
+              start: hour
+              offset: -8h
             now:
               show: true
               label: Now
-              color: red
+              color: '#8a8a8a'
+            yaxis:
+              - decimals: 0
             series:
               - entity: sensor.amber_express_home_general_price
-                name: Import Price
+                name: Import
                 type: line
-                curve: smooth
-                color: '#e74c3c'
+                curve: stepline
+                color: '#e76624'
+                stroke_width: 2
+                float_precision: 1
                 extend_to: now
                 transform: "return x * 100;"
                 unit: "c/kWh"
               - entity: sensor.amber_express_home_feed_in_price
-                name: Feed-in Price
+                name: Feed-in
                 type: area
-                curve: smooth
-                color: '#2ecc71'
-                opacity: 0.3
+                curve: stepline
+                color: '#338ced'
+                opacity: 0.2
+                stroke_width: 2
+                float_precision: 1
                 extend_to: now
                 transform: "return x * 100;"
                 unit: "c/kWh"
+              - entity: sensor.amber_express_home_general_price
+                name: Import forecast
+                type: line
+                curve: stepline
+                color: '#e76624'
+                stroke_width: 2
+                stroke_dash: 4
+                float_precision: 1
+                extend_to: false
+                unit: "c/kWh"
+                show:
+                  in_header: false
+                  legend_value: false
+                # Amber's forecast is a list of {time, value} in $/kWh; the chart shows c/kWh
+                data_generator: |
+                  return (entity.attributes.forecast || []).map((f) => [new Date(f.time).getTime(), f.value * 100]);
+              - entity: sensor.amber_express_home_feed_in_price
+                name: Feed-in forecast
+                type: line
+                curve: stepline
+                color: '#338ced'
+                stroke_width: 2
+                stroke_dash: 4
+                float_precision: 1
+                extend_to: false
+                unit: "c/kWh"
+                show:
+                  in_header: false
+                  legend_value: false
+                data_generator: |
+                  return (entity.attributes.forecast || []).map((f) => [new Date(f.time).getTime(), f.value * 100]);
 
           # What the engine did over the last day, against battery SOC and the soak target
           - type: history-graph
@@ -203,8 +287,10 @@ views:
                 name: Engine status
               - entity: sensor.alphaess_soc_battery
                 name: Battery SOC
+                color: '#00a888'
               - entity: sensor.amber_solar_soak_target_soc
                 name: Soak target SOC
+                color: '#9887ef'
 
       # --- BATTERY, FORECASTS & KEY SETTINGS ---
       - type: grid
@@ -215,6 +301,7 @@ views:
           - type: tile
             entity: sensor.alphaess_soc_battery
             name: Battery SOC
+            color: teal
             grid_options:
               columns: 6
             features:
@@ -223,14 +310,33 @@ views:
           - type: tile
             entity: sensor.amber_solar_soak_target_soc
             name: Soak target SOC
+            color: deep-purple
             grid_options:
               columns: 6
             features:
               - type: trend-graph
                 hours_to_show: 72
           - type: tile
+            entity: sensor.amber_heat_aware_soak_target_soc
+            name: Heat-aware target
+            color: deep-purple
+            grid_options:
+              columns: 6
+            features:
+              - type: trend-graph
+                hours_to_show: 72
+          - type: tile
+            entity: input_boolean.amber_soak_heat_aware_enabled
+            name: Use heat-aware target
+            color: amber
+            tap_action:
+              action: toggle
+            grid_options:
+              columns: 6
+          - type: tile
             entity: sensor.amber_max_export_forecast_12h
             name: 12h max feed-in
+            color: blue
             grid_options:
               columns: 6
             features:
@@ -239,6 +345,7 @@ views:
           - type: tile
             entity: sensor.amber_min_import_forecast_12h
             name: 12h min import
+            color: orange
             grid_options:
               columns: 6
             features:
@@ -247,6 +354,7 @@ views:
           - type: tile
             entity: sensor.amber_solcast_10_forecast
             name: Solcast P10
+            color: amber
             grid_options:
               columns: 6
           - type: tile
@@ -304,7 +412,7 @@ views:
                 style: buttons
           - type: tile
             entity: input_number.amber_curtailment_price_threshold
-            name: Curtail ≤ price
+            name: Curtail at or below
             grid_options:
               columns: 6
             features:
@@ -313,7 +421,7 @@ views:
 
   # =========================================================================
   # VIEW 2: RULES — each rule's live result, toggle and thresholds together
-  # Each rule line shows the engine's verdict from its last run:
+  # Each rule line shows the engine's verdict from its last run, with the icon the sensor supplies:
   # 🟢 active · 🟡 active (hysteresis) · 🔵 met, higher rule won · 🟠 blocked by a hold/guard
   # ⚪ not met · ⚫ off · 🟣 hold armed
   # =========================================================================
@@ -332,12 +440,13 @@ views:
           - type: markdown
             content: |
               {%- set rules = state_attr('sensor.amber_engine_decision', 'rules') or [] -%}
-              {%- set icons = {'active': '🟢', 'active_hysteresis': '🟡', 'outranked': '🔵', 'held': '🟠', 'not_met': '⚪', 'disabled': '⚫', 'armed': '🟣', 'holding': '🛑', 'pass': '✅'} -%}
+              {%- macro icon(key) -%}{{ (rules | selectattr('key', 'eq', key) | first | default({})).icon | default('⚪') }}{%- endmacro -%}
+              {%- macro why(key) -%}<br><small>{{ (rules | selectattr('key', 'eq', key) | first | default({})).summary | default('') }}</small>{%- endmacro -%}
+              {%- macro num(id) -%}{{ states('input_number.amber_' ~ id) | int(0) }}{%- endmacro -%}
               Sell battery to the grid. When several tiers match, the lowest-numbered tier wins.
-              {% for i in [1, 2, 3] -%}
-              {%- set r = rules | selectattr('key', 'eq', 'export_' ~ i) | first | default(none) %}
+              {%- for i in [1, 2, 3] %}
 
-              {{ icons[r.state] if r else '⚪' }} **Tier {{ i }}:** SOC at or above **{{ states('input_number.amber_export_soc_' ~ i) | int }}%** and feed-in at or above **{{ states('input_number.amber_export_price_' ~ i) | int }}c**<br><small>{{ r.summary if r else '' }}</small>
+              {{ icon('export_' ~ i) }} **Tier {{ i }}:** SOC at or above **{{ num('export_soc_' ~ i) }}%** and feed-in at or above **{{ num('export_price_' ~ i) }}c**{{ why('export_' ~ i) }}
               {%- endfor %}
           - type: entities
             entities:
@@ -375,15 +484,15 @@ views:
           - type: markdown
             content: |
               {%- set rules = state_attr('sensor.amber_engine_decision', 'rules') or [] -%}
-              {%- set icons = {'active': '🟢', 'active_hysteresis': '🟡', 'outranked': '🔵', 'held': '🟠', 'not_met': '⚪', 'disabled': '⚫', 'armed': '🟣', 'holding': '🛑', 'pass': '✅'} -%}
-              {%- set r = rules | selectattr('key', 'eq', 'neg_import') | first | default(none) -%}
+              {%- macro icon(key) -%}{{ (rules | selectattr('key', 'eq', key) | first | default({})).icon | default('⚪') }}{%- endmacro -%}
+              {%- macro why(key) -%}<br><small>{{ (rules | selectattr('key', 'eq', key) | first | default({})).summary | default('') }}</small>{%- endmacro -%}
+              {%- macro num(id) -%}{{ states('input_number.amber_' ~ id) | int(0) }}{%- endmacro -%}
               Charge the battery from the grid when power is cheap.
 
-              {{ icons[r.state] if r else '⚪' }} **Negative import** (highest priority): import at or below **{{ states('input_number.amber_negative_import_price_threshold') | int }}c** turns PV off and draws from the grid (Mode 7) while the battery is below 98% (held until full)<br><small>{{ r.summary if r else '' }}</small>
-              {% for i in [1, 2] -%}
-              {%- set r = rules | selectattr('key', 'eq', 'import_' ~ i) | first | default(none) %}
+              {{ icon('neg_import') }} **Negative import** (highest priority): import at or below **{{ num('negative_import_price_threshold') }}c** turns PV off and draws from the grid (Mode 7) while the battery is below 98%, then holds until it is full{{ why('neg_import') }}
+              {%- for i in [1, 2] %}
 
-              {{ icons[r.state] if r else '⚪' }} **Tier {{ i }}:** SOC at or below **{{ states('input_number.amber_import_soc_' ~ i) | int }}%** and import at or below **{{ states('input_number.amber_import_price_' ~ i) | int }}c** (Mode 6)<br><small>{{ r.summary if r else '' }}</small>
+              {{ icon('import_' ~ i) }} **Tier {{ i }}:** SOC at or below **{{ num('import_soc_' ~ i) }}%** and import at or below **{{ num('import_price_' ~ i) }}c** (Mode 6){{ why('import_' ~ i) }}
               {%- endfor %}
           - type: entities
             entities:
@@ -419,14 +528,19 @@ views:
           - type: markdown
             content: |
               {%- set rules = state_attr('sensor.amber_engine_decision', 'rules') or [] -%}
-              {%- set icons = {'active': '🟢', 'active_hysteresis': '🟡', 'outranked': '🔵', 'held': '🟠', 'not_met': '⚪', 'disabled': '⚫', 'armed': '🟣', 'holding': '🛑', 'pass': '✅'} -%}
-              {%- set soak = rules | selectattr('key', 'eq', 'solar_soak') | first | default(none) -%}
-              {%- set curt = rules | selectattr('key', 'eq', 'curtailed') | first | default(none) -%}
+              {%- macro icon(key) -%}{{ (rules | selectattr('key', 'eq', key) | first | default({})).icon | default('⚪') }}{%- endmacro -%}
+              {%- macro why(key) -%}<br><small>{{ (rules | selectattr('key', 'eq', key) | first | default({})).summary | default('') }}</small>{%- endmacro -%}
+              {%- macro num(id) -%}{{ states('input_number.amber_' ~ id) | int(0) }}{%- endmacro -%}
               {%- set w = 'sensor.amber_negative_export_forecast_12h' -%}
-              {%- set clr = state_attr(w, 'clearing_price') %}
-              {{ icons[soak.state] if soak else '⚪' }} **Solar Soak:** before a low-price solar day, pre-export down to **{{ states('sensor.amber_solar_soak_target_soc') | int(0) }}%** (never below **{{ states('input_number.amber_soak_min_soc') | int }}%**) in the best-paying intervals before the cutoff, never below **{{ states('input_number.amber_soak_min_pre_export_price') | int }}c**.{% if state_attr(w, 'eligible') and clr is not none %} Selling now at or above **{{ clr | float(0) | round(1) }}c** ({{ state_attr(w, 'needed_min') }} min needed of {{ state_attr(w, 'qualifying_min') }} min available).{% endif %} {{ 'Done for today.' if is_state('input_boolean.amber_solar_soak_completed_today', 'on') else '' }}<br><small>{{ soak.summary if soak else '' }}</small>
+              {%- set clearing = state_attr(w, 'clearing_price') | float(none) -%}
+              Make room for cheap midday solar, and stop exporting when feed-in is worth nothing.
 
-              {{ icons[curt.state] if curt else '⚪' }} **Curtailment:** when the battery is full and feed-in is at or below **{{ states('input_number.amber_curtailment_price_threshold') | int }}c**, stop exporting until feed-in recovers by the price hysteresis. Exports are also blocked whenever feed-in is negative.<br><small>{{ curt.summary if curt else '' }}</small>
+              {{ icon('solar_soak') }} **Solar soak:** before a low-price solar day, pre-export down to **{{ states('sensor.amber_solar_soak_target_soc') | int(0) }}%** (never below **{{ num('soak_min_soc') }}%**) in the best-paying intervals before the cutoff, at **{{ num('soak_min_pre_export_price') }}c** or more.
+              {%- if is_state('input_boolean.amber_solar_soak_completed_today', 'on') %} Done for today.
+              {%- elif is_state('input_boolean.amber_solar_soak_enabled', 'on') and state_attr(w, 'eligible') and clearing is not none %} Today it sells at or above **{{ clearing | round(1) }}c** ({{ state_attr(w, 'needed_min') }} min needed, {{ state_attr(w, 'qualifying_min') }} min available).
+              {%- endif %}{{ why('solar_soak') }}
+
+              {{ icon('curtailed') }} **Curtailment:** when the battery is full and feed-in is at or below **{{ num('curtailment_price_threshold') }}c**, stop exporting until feed-in recovers by the price hysteresis. Exports are also blocked while feed-in is negative and SOC is at or above **{{ num('negative_feed_in_min_soc') }}%**. Both apply in daylight only.{{ why('curtailed') }}
           - type: entities
             entities:
               - type: section
@@ -439,6 +553,8 @@ views:
                 name: Minimum on/off dwell (min)
               - entity: sensor.amber_solar_soak_target_soc
                 name: Today's target SOC
+              - entity: input_boolean.amber_soak_heat_aware_enabled
+                name: Use heat-aware target
               - entity: sensor.amber_negative_export_forecast_12h
                 name: Pre-export window
               - entity: input_boolean.amber_solar_soak_completed_today
@@ -449,6 +565,8 @@ views:
                 name: Enabled
               - entity: input_number.amber_curtailment_price_threshold
                 name: Curtail at or below (c/kWh)
+              - entity: input_number.amber_negative_feed_in_min_soc
+                name: Block negative feed-in from SOC (%)
 
       # --- PREDICTIVE HOLDS ---
       - type: grid
@@ -459,14 +577,15 @@ views:
           - type: markdown
             content: |
               {%- set rules = state_attr('sensor.amber_engine_decision', 'rules') or [] -%}
-              {%- set icons = {'active': '🟢', 'active_hysteresis': '🟡', 'outranked': '🔵', 'held': '🟠', 'not_met': '⚪', 'disabled': '⚫', 'armed': '🟣', 'holding': '🛑', 'pass': '✅'} -%}
-              {%- set he = rules | selectattr('key', 'eq', 'holding_spike') | first | default(none) -%}
-              {%- set hi = rules | selectattr('key', 'eq', 'holding_import') | first | default(none) -%}
+              {%- macro icon(key) -%}{{ (rules | selectattr('key', 'eq', key) | first | default({})).icon | default('⚪') }}{%- endmacro -%}
+              {%- macro why(key) -%}<br><small>{{ (rules | selectattr('key', 'eq', key) | first | default({})).summary | default('') }}</small>{%- endmacro -%}
+              {%- macro num(id) -%}{{ states('input_number.amber_' ~ id) | int(0) }}{%- endmacro -%}
+              {%- macro cents(entity) -%}{{ states(entity) | float(0) | round(1) ~ 'c' if has_value(entity) else 'unavailable' }}{%- endmacro -%}
               Wait for a better price that Amber forecasts in the next 12 hours.
 
-              {{ icons[he.state] if he else '⚪' }} **Export hold:** pause exports while the 12h max feed-in (now **{{ states('sensor.amber_max_export_forecast_12h') | float(0) | round(1) }}c**) is at or above **{{ states('input_number.amber_export_forecast_threshold') | int }}c** and beats the live price. Released if live feed-in goes above **{{ states('input_number.amber_export_absolute_override') | int }}c**.<br><small>{{ he.summary if he else '' }}</small>
+              {{ icon('holding_spike') }} **Export hold:** pause exports while the 12h max feed-in (now **{{ cents('sensor.amber_max_export_forecast_12h') }}**) is at or above **{{ num('export_forecast_threshold') }}c** and beats the live price. Released when live feed-in reaches **{{ num('export_absolute_override') }}c**.{{ why('holding_spike') }}
 
-              {{ icons[hi.state] if hi else '⚪' }} **Import hold:** pause charging while the 12h min import (now **{{ states('sensor.amber_min_import_forecast_12h') | float(0) | round(1) }}c**) is at or below **{{ states('input_number.amber_import_forecast_threshold') | int }}c** and beats the live price. Released if live import goes below **{{ states('input_number.amber_import_absolute_override') | int }}c**.<br><small>{{ hi.summary if hi else '' }}</small>
+              {{ icon('holding_import') }} **Import hold:** pause charging while the 12h min import (now **{{ cents('sensor.amber_min_import_forecast_12h') }}**) is at or below **{{ num('import_forecast_threshold') }}c** and beats the live price. Released when live import drops to **{{ num('import_absolute_override') }}c**.{{ why('holding_import') }}
           - type: entities
             entities:
               - type: section
@@ -476,7 +595,7 @@ views:
               - entity: input_number.amber_export_forecast_threshold
                 name: Hold if 12h max is at or above (c)
               - entity: input_number.amber_export_absolute_override
-                name: Release if live is above (c)
+                name: Release at or above live price (c)
               - type: section
                 label: Import hold
               - entity: input_boolean.amber_predictive_import_hold
@@ -484,7 +603,7 @@ views:
               - entity: input_number.amber_import_forecast_threshold
                 name: Hold if 12h min is at or below (c)
               - entity: input_number.amber_import_absolute_override
-                name: Release if live is below (c)
+                name: Release at or below live price (c)
 
   # =========================================================================
   # VIEW 3: TUNING — battery model, hysteresis, safeguards, manual control
@@ -505,9 +624,21 @@ views:
             content: |
               The target SOC is recalculated at 00:01, 06:00 and 16:05, and whenever one of these settings changes:
 
-              `target = max SOC − ((Solcast P10 × weight − daytime load) ÷ capacity × 100)`, kept between the floor and the max.
+              {%- set t = 'sensor.amber_solar_soak_target_soc' -%}
+              {%- set h = 'sensor.amber_heat_aware_soak_target_soc' %}
 
-              Right now: Solcast **{{ states('sensor.amber_solcast_10_forecast') | float(0) }} kWh**, daytime load **{{ states('sensor.amber_average_daytime_house_load') | float(0) }} kWh** → target **{{ states('sensor.amber_solar_soak_target_soc') | int(0) }}%**.
+              **Standard:** `max SOC − ((Solcast P10 × weight − daytime load) ÷ capacity × 100)`<br>
+              **Heat-aware:** `max SOC − ((solar − day load − overnight load) ÷ capacity × 100)`, where solar is Solcast's main forecast up to the solar cap, and the day load rises with the forecast maximum temperature.
+
+              Both are kept between the floor and the max.
+
+              In use now: **{{ 'heat-aware' if state_attr(t, 'method') == 'heat_aware' else 'standard' }}**, target **{{ states(t) | int(0) }}%**. Solcast P10 is **{{ states('sensor.amber_solcast_10_forecast', with_unit=True) }}** and the average daytime load **{{ states('sensor.amber_average_daytime_house_load', with_unit=True) }}**.
+
+              {% if has_value(h) -%}
+              Heat-aware target: **{{ states(h) | int(0) }}%** for a forecast maximum of **{{ state_attr(h, 'forecast_max') }}°C**.
+              {%- else -%}
+              Heat-aware target unavailable: {{ state_attr(t, 'heat_aware_status') or 'waiting for the first calculation' }}.
+              {%- endif %}
           - type: entities
             entities:
               - entity: input_number.amber_battery_capacity
@@ -517,13 +648,25 @@ views:
               - entity: input_number.amber_soak_min_soc
                 name: Minimum SOC floor (%)
               - entity: input_number.amber_soak_forecast_weight
-                name: Solcast forecast weight (×)
+                name: Solcast forecast weight (×, standard only)
               - entity: input_number.amber_inverter_power
                 name: Inverter discharge power (kW)
               - entity: sensor.amber_solcast_10_forecast
                 name: Solcast P10 forecast
               - entity: sensor.amber_average_daytime_house_load
                 name: 7-day avg daytime load
+              - type: section
+                label: Heat-aware target
+              - entity: input_boolean.amber_soak_heat_aware_enabled
+                name: Use heat-aware target
+              - entity: input_number.amber_soak_heat_load_rate
+                name: Extra load per degree (kWh/°C)
+              - entity: input_number.amber_soak_heat_threshold
+                name: Extra load starts above (°C)
+              - entity: input_number.amber_soak_solar_cap
+                name: Daily solar cap (kWh)
+              - entity: sensor.amber_heat_aware_soak_target_soc
+                name: Heat-aware target SOC
 
       # --- HYSTERESIS & SAFEGUARDS ---
       - type: grid

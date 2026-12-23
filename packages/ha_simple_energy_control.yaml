@@ -5,20 +5,27 @@
 #
 # A native Home Assistant package that installs all helpers, template sensors,
 # and automations for HA Simple Energy Control in a single file.
+# Needs Home Assistant 2024.12 or newer.
 #
 # INSTALLATION:
 #   1. Enable packages in configuration.yaml (once only):
 #        homeassistant:
 #          packages: !include_dir_named packages
-#   2. Copy this file into your HA config "packages/" folder.
-#   3. Update the USER CONFIGURATION section below for your environment.
+#   2. Update the USER CONFIGURATION entity IDs below for your environment.
+#   3. Copy this file into your HA config "packages/" folder.
 #   4. Restart Home Assistant.
 #   5. Configure the Lovelace dashboard (see dashboard.yaml).
+#
+# CONTENTS (top to bottom):
+#   utility_meter / sensor   day and night split of the house load, 7-day statistics
+#   template                 forecasts, soak targets, pre-export window, engine decision
+#   input_*                  thresholds, feature toggles, status text
+#   automation               soak daily cycle, load meter switch, dispatch engine, reset check
 
 # ===========================================================================
 # USER CONFIGURATION
-# Update the entity IDs and service names in this section to match your
-# Home Assistant environment before copying this file to your packages/ folder.
+# Entity IDs are used directly throughout this file. If yours differ, find and
+# replace them before copying the file to your packages/ folder.
 # ===========================================================================
 #
 # -- AMBER ELECTRIC (Amber Express integration ≥ v2.0) ----------------------
@@ -39,11 +46,9 @@
 # Optional but recommended for Solar Soak pre-export logic.
 # Install from HACS: https://github.com/BJReplay/ha-solcast-solar
 #
-#   Solcast forecast remaining today sensor:
-#     sensor.solcast_pv_forecast_forecast_remaining_today
-#
-#   If your Solcast entity is named differently (e.g. sensor.solcast_pv_forecast_forecast_today),
-#   update the sensor entity ID in the template sensor below.
+#   Forecast sensors (today is used before 16:00, tomorrow from 16:00):
+#     sensor.solcast_pv_forecast_forecast_today
+#     sensor.solcast_pv_forecast_forecast_tomorrow
 #
 # -- ALPHAESS BATTERY (Hillviewlodge Modbus integration) --------------------
 # Docs: https://projects.hillviewlodge.ie/alphaess/
@@ -56,6 +61,9 @@
 #
 #   Inverter work mode sensor (used for inverter health check):
 #     sensor.alphaess_inverter_work_mode
+#
+#   Dispatch register read back from the inverter (used to confirm a reset):
+#     sensor.alphaess_dispatch_start
 #
 #   Dispatch mode selector (input_select):
 #     input_select.alphaess_helper_dispatch_mode
@@ -85,8 +93,17 @@
 #   Live power sensor (W, used by dashboard):
 #     sensor.shelly_ct1_power
 #
+# -- HEAT-AWARE SOAK TARGET (optional) ---------------------------------------
+#   Whole-house energy sensor (running total in kWh; from the AlphaESS package):
+#     sensor.alphaess_total_house_load
+#
+#   Weather entity with a daily forecast (for the maximum temperature):
+#     weather.forecast_home
+#
+#   Without these the heat-aware target stays unavailable and the standard target is used.
+#
 # -- NOTIFICATIONS -----------------------------------------------------------
-#   Mobile app notification service:
+#   Mobile app notification action:
 #     notify.mobile_app_phone
 #
 #   Replace "phone" with the name of your device as it appears under
@@ -95,6 +112,8 @@
 #
 # ===========================================================================
 
+# House load split into day (sunrise to sunset) and night by automation
+# amber_house_load_tariff_switch.
 utility_meter:
   amber_house_load_split:
     source: sensor.shelly_ct1_energy
@@ -104,6 +123,8 @@ utility_meter:
       - night
 
 sensor:
+  # Daytime load over the last 7 days; averaged per day by Amber Average Daytime House Load.
+  # sampling_size must exceed the meter's updates in 7 days, or the window is cut short.
   - platform: statistics
     name: "Amber 7-Day Daytime House Load"
     unique_id: amber_7_day_daytime_house_load
@@ -131,57 +152,60 @@ template:
           {{ has_value('sensor.alphaess_soc_battery') and
              has_value('sensor.alphaess_inverter_work_mode') }}
 
-  - sensor:
-      # Maximum expected feed-in (export) price over the next 12 hours.
-      # A high value here triggers the predictive export hold, preserving
-      # battery capacity for the upcoming price spike.
+  # Highest feed-in and lowest import price forecast for the next 12 hours, in c/kWh. Only the
+  # predictive holds act on them. Trigger-based: recalculated when Amber Express updates its price
+  # or forecast, with a 15-minute fallback, instead of every minute as a now() template would be.
+  # Unavailable without a forecast, so a missing forecast never looks like a 0c price.
+  - triggers:
+      - trigger: state
+        entity_id:
+          - sensor.amber_express_home_feed_in_price   # ← update if your site name differs
+          - sensor.amber_express_home_general_price   # ← update if your site name differs
+      - trigger: time_pattern
+        minutes: "/15"
+      - trigger: homeassistant
+        event: start
+      - trigger: event
+        event_type: event_template_reloaded
+    actions:
+      - variables:
+          prices_12h: >
+            {%- set t_now = now() -%}
+            {%- set t_end = t_now + timedelta(hours=12) -%}
+            {%- set ns = namespace(out={}) -%}
+            {%- for key, entity in [('feed_in', 'sensor.amber_express_home_feed_in_price'),
+                                    ('general', 'sensor.amber_express_home_general_price')] -%}
+              {%- set found = namespace(prices=[]) -%}
+              {%- for item in state_attr(entity, 'forecast') or [] -%}
+                {%- set t = as_datetime(item.time, none) -%}
+                {%- set price = item.value | float(none) -%}
+                {%- if t is not none and price is not none and t_now < t <= t_end -%}
+                  {%- set found.prices = found.prices + [(price * 100) | round(2)] -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set ns.out = dict(ns.out, **{key: found.prices}) -%}
+            {%- endfor -%}
+            {{ {'max_feed_in': ns.out.feed_in | max if ns.out.feed_in else none,
+                'min_import': ns.out.general | min if ns.out.general else none} }}
+    sensor:
+      # A high value arms the predictive export hold, keeping the battery for the coming spike
       - name: "Amber Max Export Forecast 12h"
         unique_id: amber_max_export_forecast_12h
         unit_of_measurement: "c/kWh"
         state_class: measurement
         icon: mdi:chart-line-variant
-        state: >
-          {% set fcast = state_attr('sensor.amber_express_home_feed_in_price', 'forecast') %}
-          {% if fcast %}
-            {% set start = now() %}
-            {% set end = now() + timedelta(hours=12) %}
-            {% set ns = namespace(vals=[]) %}
-            {% for item in fcast %}
-              {% set item_dt = as_datetime(item.time) %}
-              {% if item_dt is not none and item_dt > start and item_dt <= end %}
-                {% set ns.vals = ns.vals + [(item.value | float(0)) * 100] %}
-              {% endif %}
-            {% endfor %}
-            {{ ns.vals | max if ns.vals else 0 }}
-          {% else %}
-            0
-          {% endif %}
-
-      # Minimum expected general (import) price over the next 12 hours.
-      # A low value here triggers the predictive import hold, waiting for
-      # the upcoming cheap period before force-charging.
+        availability: "{{ prices_12h.max_feed_in is not none }}"
+        state: "{{ prices_12h.max_feed_in }}"
+      # A low value arms the predictive import hold, waiting for the coming cheap period
       - name: "Amber Min Import Forecast 12h"
         unique_id: amber_min_import_forecast_12h
         unit_of_measurement: "c/kWh"
         state_class: measurement
         icon: mdi:chart-line-variant
-        state: >
-          {% set fcast = state_attr('sensor.amber_express_home_general_price', 'forecast') %}
-          {% if fcast %}
-            {% set start = now() %}
-            {% set end = now() + timedelta(hours=12) %}
-            {% set ns = namespace(vals=[]) %}
-            {% for item in fcast %}
-              {% set item_dt = as_datetime(item.time) %}
-              {% if item_dt is not none and item_dt > start and item_dt <= end %}
-                {% set ns.vals = ns.vals + [(item.value | float(0)) * 100] %}
-              {% endif %}
-            {% endfor %}
-            {{ ns.vals | min if ns.vals else 0 }}
-          {% else %}
-            0
-          {% endif %}
+        availability: "{{ prices_12h.min_import is not none }}"
+        state: "{{ prices_12h.min_import }}"
 
+  - sensor:
       # Solcast conservative 10% solar forecast (kWh) for today.
       # Checks 'estimate10', 'pv_estimate10', or detailedForecast across Solcast entities.
       - name: "Amber Solcast 10 Forecast"
@@ -253,31 +277,45 @@ template:
   # hysteresis, and holds either state for the minimum dwell. Hard stops (done today, no surplus,
   # feed-in below the minimum pre-export price − hysteresis) and a price at or above
   # clearing + hysteresis bypass the dwell.
-  - trigger:
-      - platform: time_pattern
+  - triggers:
+      - trigger: time_pattern
         minutes: "/1"
-      - platform: state
+        id: minute
+      - trigger: state
         entity_id:
           - sensor.amber_express_home_feed_in_price   # ← update if your site name differs
           - sensor.alphaess_soc_battery
           - sensor.amber_solar_soak_target_soc
+          - input_boolean.amber_solar_soak_enabled
           - input_boolean.amber_solar_soak_completed_today
           - input_number.amber_soak_min_pre_export_price
           - input_number.amber_soak_min_dwell
+          - input_number.amber_soak_max_target_soc
+          - input_number.amber_soak_min_soc
+          - input_number.amber_battery_capacity
+          - input_number.amber_inverter_power
           - input_number.amber_price_hysteresis
+          - input_number.amber_soc_hysteresis
           - input_number.amber_curtailment_price_threshold
-      - platform: homeassistant
+      - trigger: homeassistant
         event: start
-      - platform: event
+      - trigger: event
         event_type: event_template_reloaded
-    action:
+    # The minute tick ends dwells on time. It has nothing to do while soak is off or done for the
+    # day, so only the price, SOC and settings triggers above update the diagnostics then.
+    conditions:
+      - >
+        {{ trigger.id != 'minute' or
+           (is_state('input_boolean.amber_solar_soak_enabled', 'on') and
+            is_state('input_boolean.amber_solar_soak_completed_today', 'off')) }}
+    actions:
       - variables:
           plan: >
             {#- now() returns a new value on every call, so capture it once for consistent comparisons -#}
             {%- set t_now = now() -%}
             {%- set now_ts = as_timestamp(t_now) -%}
             {%- set fcast = state_attr('sensor.amber_express_home_feed_in_price', 'forecast') or [] -%}
-            {%- set live = (states('sensor.amber_express_home_feed_in_price') | float(0)) * 100 -%}
+            {%- set live = (states('sensor.amber_express_home_feed_in_price') | float(0) * 100) | round(2) -%}
             {%- set thresh = states('input_number.amber_curtailment_price_threshold') | float(0) -%}
             {%- set min_p = states('input_number.amber_soak_min_pre_export_price') | float(0) -%}
             {%- set hyst = states('input_number.amber_price_hysteresis') | float(0) -%}
@@ -305,7 +343,7 @@ template:
             {%- for item in fcast -%}
               {%- set ts = as_timestamp(item.time, none) -%}
               {%- if ts is not none and ts > now_ts and ts < default_cut -%}
-                {%- set price = (item.value | float(0)) * 100 -%}
+                {%- set price = (item.value | float(0) * 100) | round(2) -%}
                 {%- set p.items = p.items + [[ts, price]] -%}
                 {%- if p.t_neg is none and ts >= default_cut - 16200 and price <= thresh -%}{%- set p.t_neg = ts -%}{%- endif -%}
               {%- endif -%}
@@ -346,7 +384,7 @@ template:
             {%- else -%}
               {%- set st = 'on' if (stay if was_on else enter) else 'off' -%}
             {%- endif -%}
-            {{ {'state': st, 'clearing_price': clearing | round(2), 'live_price': live | round(2),
+            {{ {'state': st, 'clearing_price': clearing, 'live_price': live,
                 'needed_min': (secs_needed / 60) | round(0) | int if eligible else 0,
                 'qualifying_min': (c.qual / 60) | round(0) | int, 'selected': a.n,
                 'cutoff': cutoff | timestamp_local, 'time_pressure': pressure and eligible,
@@ -374,85 +412,248 @@ template:
           eligible: "{{ plan.eligible }}"
           dwell_remaining_s: "{{ plan.dwell_remaining_s }}"
 
-  - trigger:
+  # Daily whole-house energy for the heat-aware soak target, split at sunrise and sunset, with the
+  # maximum temperature forecast that morning. State = number of complete days held (max 14).
+  # 'mark' is the last sunrise/sunset reading; a day is only recorded when both of its ends were
+  # captured, so an outage skips that day instead of recording a wrong one.
+  - triggers:
+      - trigger: sun
+        event: sunrise
+        id: sunrise
+      - trigger: sun
+        event: sunset
+        id: sunset
+    actions:
+      - variables:
+          fc: {}
+      - if:
+          - condition: template
+            value_template: "{{ has_value('weather.forecast_home') }}"
+        then:
+          - action: weather.get_forecasts
+            target:
+              entity_id: weather.forecast_home
+            data:
+              type: daily
+            response_variable: fc
+            continue_on_error: true
+      - variables:
+          log: >
+            {%- set me = 'sensor.amber_soak_load_history' -%}
+            {%- set t_now = now() -%}
+            {%- set today = t_now.date().isoformat() -%}
+            {%- set yesterday = (t_now - timedelta(days=1)).date().isoformat() -%}
+            {%- set days = state_attr(me, 'days') or [] -%}
+            {%- set last = state_attr(me, 'mark') or {} -%}
+            {%- set meter = states('sensor.alphaess_total_house_load') | float(none) -%}
+            {%- set used = (meter - last.meter) | round(2) if meter is not none and last.get('meter') is not none else none -%}
+            {%- set used = used if used is not none and 0 <= used < 200 else none -%}
+            {%- if trigger.id == 'sunrise' -%}
+              {%- set ns = namespace(tmax=none) -%}
+              {%- for f in ((fc or {}).get('weather.forecast_home') or {}).get('forecast') or [] -%}
+                {%- if (as_datetime(f['datetime']) | as_local).date().isoformat() == today and f.get('temperature') is not none -%}
+                  {%- set ns.tmax = f['temperature'] | float -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set night = used if last.get('at') == 'sunset' and last.get('date') == yesterday else none -%}
+              {{ {'days': days, 'mark': {'at': 'sunrise', 'date': today, 'meter': meter, 'tmax': ns.tmax, 'night': night}} }}
+            {%- else -%}
+              {%- set ok = used is not none and last.get('at') == 'sunrise' and last.get('date') == today and last.get('tmax') is not none -%}
+              {%- set new = [{'date': today, 'day': used, 'night': last.get('night'), 'tmax': last.get('tmax')}] if ok else [] -%}
+              {{ {'days': (days + new)[-14:], 'mark': {'at': 'sunset', 'date': today, 'meter': meter}} }}
+            {%- endif -%}
+    sensor:
+      - name: "Amber Soak Load History"
+        unique_id: amber_soak_load_history
+        icon: mdi:home-thermometer-outline
+        state: "{{ log.days | count }}"
+        attributes:
+          # Each day: date, day (kWh sunrise-sunset), night (kWh sunset-sunrise before it), tmax (forecast °C)
+          days: "{{ log.days }}"
+          mark: "{{ log.mark }}"
+
+  # Soak target SOC, standard and heat-aware.
+  - triggers:
       # Freeze the target SOC calculation to specific times (midnight, 6AM, 4:05PM)
       # to prevent micro-adjustments as the Solcast forecast dances during the day.
       # 16:05 (rather than 16:00:00) gives the Solcast forecast sensor time to switch
       # to tomorrow's forecast (which evaluates at 16:00:00) without race conditions.
-      - platform: time
+      - trigger: time
         at: "00:01:00"
-      - platform: time
+      - trigger: time
         at: "06:00:00"
-      - platform: time
+      - trigger: time
         at: "16:05:00"
-      - platform: homeassistant
+      - trigger: homeassistant
         event: start
-      - platform: state
+      - trigger: state
         entity_id:
           - input_number.amber_soak_forecast_weight
           - input_number.amber_battery_capacity
           - input_number.amber_soak_max_target_soc
           - input_number.amber_soak_min_soc
+          - input_boolean.amber_soak_heat_aware_enabled
+          - input_number.amber_soak_heat_load_rate
+          - input_number.amber_soak_heat_threshold
+          - input_number.amber_soak_solar_cap
+    actions:
+      - variables:
+          fc: {}
+      # A missing weather entity or a failed forecast must never stop the standard target updating
+      - if:
+          - condition: template
+            value_template: "{{ has_value('weather.forecast_home') }}"
+        then:
+          - action: weather.get_forecasts
+            target:
+              entity_id: weather.forecast_home
+            data:
+              type: daily
+            response_variable: fc
+            continue_on_error: true
+      # Heat-aware target: Max SOC - (solar - day load - overnight load) / capacity * 100, where
+      #   solar     = min(Solcast main forecast, solar cap)
+      #   day load  = 7-day load without its heat part + rate * degrees of forecast max above the threshold
+      #   overnight = 7-day average night load * share of the night still to come
+      # 'problem' says why it is unavailable; the standard target is then used whatever the switch says.
+      - variables:
+          heat: >
+            {%- set t_now = now() -%}
+            {%- set use_tomorrow = t_now.hour >= 16 -%}
+            {%- set for_date = (t_now + timedelta(days=1 if use_tomorrow else 0)).date().isoformat() -%}
+            {%- set oldest = (t_now - timedelta(days=14)).date().isoformat() -%}
+            {%- set rate = states('input_number.amber_soak_heat_load_rate') | float(0) -%}
+            {%- set threshold = states('input_number.amber_soak_heat_threshold') | float(30) -%}
+            {%- set solar_cap = states('input_number.amber_soak_solar_cap') | float(0) -%}
+            {%- set cap = states('input_number.amber_battery_capacity') | float(0) -%}
+            {%- set max_t = states('input_number.amber_soak_max_target_soc') | float(95) -%}
+            {%- set min_t = states('input_number.amber_soak_min_soc') | float(20) -%}
+            {%- set me = 'sensor.amber_heat_aware_soak_target_soc' -%}
+            {#- Forecast maximum for the solar day; reuse the last one if the weather service is briefly down -#}
+            {%- set ns = namespace(tmax=none, solar=none, base=0, night=0, nights=0) -%}
+            {%- for f in ((fc or {}).get('weather.forecast_home') or {}).get('forecast') or [] -%}
+              {%- if (as_datetime(f['datetime']) | as_local).date().isoformat() == for_date and f.get('temperature') is not none -%}
+                {%- set ns.tmax = f['temperature'] | float -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {%- if ns.tmax is none and state_attr(me, 'forecast_for') == for_date -%}
+              {%- set ns.tmax = state_attr(me, 'forecast_max') -%}
+            {%- endif -%}
+            {%- set solcast = ['sensor.solcast_pv_forecast_forecast_tomorrow', 'sensor.solcast_forecast_tomorrow'] if use_tomorrow
+                 else ['sensor.solcast_pv_forecast_forecast_today', 'sensor.solcast_forecast_today'] -%}
+            {%- for s in solcast if ns.solar is none and has_value(s) -%}
+              {%- set ns.solar = states(s) | float(none) -%}
+            {%- endfor -%}
+            {#- Load averages over the last 7 recorded days, with each day's heat part removed -#}
+            {%- set days = ((state_attr('sensor.amber_soak_load_history', 'days') or []) | selectattr('date', 'ge', oldest) | list)[-7:] -%}
+            {%- for d in days -%}
+              {%- set ns.base = ns.base + d.day - rate * ([d.tmax - threshold, 0] | max) -%}
+              {%- if d.night is not none -%}
+                {%- set ns.night = ns.night + d.night -%}
+                {%- set ns.nights = ns.nights + 1 -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {#- Share of the night left: all of it from 16:00 until sunset, then falling to none at sunrise -#}
+            {%- set rise = as_timestamp(state_attr('sun.sun', 'next_rising'), none) -%}
+            {%- set dusk = as_timestamp(state_attr('sun.sun', 'next_setting'), none) -%}
+            {%- if is_state('sun.sun', 'below_horizon') and rise is not none and dusk is not none -%}
+              {%- set share = [[(rise - as_timestamp(t_now)) / (86400 - (dusk - rise)), 0] | max, 1] | min -%}
+            {%- else -%}
+              {%- set share = 1 if use_tomorrow else 0 -%}
+            {%- endif -%}
+            {%- set problem = 'Set the solar cap' if solar_cap <= 0
+                 else 'Battery capacity is not set' if cap <= 0
+                 else 'Needs 3 days of load history (' ~ (days | count) ~ ' so far)' if days | count < 3 or ns.nights == 0
+                 else 'No temperature forecast' if ns.tmax is none
+                 else 'No Solcast forecast' if ns.solar is none
+                 else '' -%}
+            {%- if problem -%}
+              {{ {'problem': problem, 'target': none} }}
+            {%- else -%}
+              {%- set solar = [ns.solar, solar_cap] | min -%}
+              {%- set base = [ns.base / (days | count), 0] | max -%}
+              {%- set extra = rate * ([ns.tmax - threshold, 0] | max) -%}
+              {%- set night = ns.night / ns.nights * share -%}
+              {%- set room = solar - base - extra - night -%}
+              {%- set raw = max_t - room / cap * 100 -%}
+              {{ {'problem': '', 'target': ([[raw, min_t] | max, max_t] | min) | round(0) | int,
+                  'unclamped': raw | round(1), 'forecast_for': for_date, 'forecast_max': ns.tmax,
+                  'solcast': ns.solar | round(2), 'solar': solar | round(2), 'base': base | round(2),
+                  'extra': extra | round(2), 'night': night | round(2), 'share': share | round(2),
+                  'room': room | round(2), 'days': days | count} }}
+            {%- endif -%}
+          # Standard target: Max SOC - (Solcast P10 * weight - daytime load) / capacity * 100, kept
+          # between the floor and the max
+          standard: >
+            {%- set solcast = states('sensor.amber_solcast_10_forecast') | float(0) -%}
+            {%- set weight = states('input_number.amber_soak_forecast_weight') | float(1) -%}
+            {%- set load = states('sensor.amber_average_daytime_house_load') | float(0) -%}
+            {%- set cap = states('input_number.amber_battery_capacity') | float(10) -%}
+            {%- set max_t = states('input_number.amber_soak_max_target_soc') | float(95) -%}
+            {%- set min_t = states('input_number.amber_soak_min_soc') | float(20) -%}
+            {%- set room = [solcast * weight - load, 0] | max -%}
+            {%- set headroom = room / cap * 100 if cap > 0 else 0 -%}
+            {{ {'target': ([[max_t - headroom, min_t] | max, max_t] | min) | round(0) | int,
+                'solcast': solcast, 'weight': weight, 'load': load, 'cap': cap, 'max_t': max_t, 'min_t': min_t,
+                'room': room | round(2), 'headroom': headroom | round(1)} }}
+          use_heat: "{{ is_state('input_boolean.amber_soak_heat_aware_enabled', 'on') and heat.target is not none }}"
     sensor:
-      # Calculates the target battery SOC to pre-discharge down to before the negative price window.
-      # Formula: Target SOC = Max Target SOC - (((Solcast 10% kWh * Weight) - Daytime House Load) / Battery Capacity kWh) * 100
-      # Clamped between amber_soak_min_soc and amber_soak_max_target_soc.
+      # Shown beside the standard target. Only used by the engine when
+      # input_boolean.amber_soak_heat_aware_enabled is on (see Amber Solar Soak Target SOC).
+      - name: "Amber Heat Aware Soak Target SOC"
+        unique_id: amber_heat_aware_soak_target_soc
+        unit_of_measurement: "%"
+        state_class: measurement
+        icon: mdi:sun-thermometer
+        availability: "{{ heat.target is not none }}"
+        state: "{{ heat.target }}"
+        attributes:
+          calculated_at: "{{ now().isoformat() }}"
+          forecast_for: "{{ heat.get('forecast_for') }}"
+          forecast_max: "{{ heat.get('forecast_max') }}"
+          solcast_kwh: "{{ heat.get('solcast') }}"
+          solar_kwh: "{{ heat.get('solar') }}"
+          normal_day_load_kwh: "{{ heat.get('base') }}"
+          heat_load_kwh: "{{ heat.get('extra') }}"
+          overnight_load_kwh: "{{ heat.get('night') }}"
+          night_share: "{{ heat.get('share') }}"
+          solar_to_batt_kwh: "{{ heat.get('room') }}"
+          unclamped_target: "{{ heat.get('unclamped') }}"
+          history_days: "{{ heat.get('days') }}"
+      # The target the engine pre-exports down to before the low-price solar window: the standard
+      # target, or the heat-aware one when it is switched on and available.
       - name: "Amber Solar Soak Target SOC"
         unique_id: amber_solar_soak_target_soc
         unit_of_measurement: "%"
         state_class: measurement
         icon: mdi:battery-arrow-down
-        state: >
-          {% set solcast_kwh = states('sensor.amber_solcast_10_forecast') | float(0) %}
-          {% set weight = states('input_number.amber_soak_forecast_weight') | float(1.0) %}
-          {% set house_load = states('sensor.amber_average_daytime_house_load') | float(0) %}
-          {% set batt_cap = states('input_number.amber_battery_capacity') | float(10.0) %}
-          {% set max_target_soc = states('input_number.amber_soak_max_target_soc') | float(95) %}
-          {% set min_soak_soc = states('input_number.amber_soak_min_soc') | float(20) %}
-          {% if batt_cap > 0 %}
-            {% set expected_solar_to_batt = (solcast_kwh * weight) - house_load %}
-            {% set expected_solar_to_batt = expected_solar_to_batt if expected_solar_to_batt > 0 else 0 %}
-            {% set required_headroom_pct = (expected_solar_to_batt / batt_cap) * 100.0 %}
-            {% set calculated_target = max_target_soc - required_headroom_pct %}
-            {% if calculated_target < min_soak_soc %}
-              {{ min_soak_soc | round(0) | int(20) }}
-            {% elif calculated_target > max_target_soc %}
-              {{ max_target_soc | round(0) | int(95) }}
-            {% else %}
-              {{ calculated_target | round(0) | int(20) }}
-            {% endif %}
-          {% else %}
-            {{ max_target_soc | round(0) | int(95) }}
-          {% endif %}
+        state: "{{ heat.target if use_heat else standard.target }}"
         # Inputs captured when the target was frozen, so the debug dashboard can show the values the
         # engine is actually using rather than recalculating from live Solcast/load figures.
+        # The kWh and headroom figures always describe the standard formula; 'method' says which target is used.
         attributes:
           calculated_at: "{{ now().isoformat() }}"
-          solcast_kwh: "{{ states('sensor.amber_solcast_10_forecast') | float(0) }}"
-          weight: "{{ states('input_number.amber_soak_forecast_weight') | float(1.0) }}"
-          house_load_kwh: "{{ states('sensor.amber_average_daytime_house_load') | float(0) }}"
-          battery_capacity_kwh: "{{ states('input_number.amber_battery_capacity') | float(10.0) }}"
-          max_target_soc: "{{ states('input_number.amber_soak_max_target_soc') | float(95) }}"
-          min_soc: "{{ states('input_number.amber_soak_min_soc') | float(20) }}"
-          expected_solar_to_batt_kwh: >
-            {% set v = (states('sensor.amber_solcast_10_forecast') | float(0)) * (states('input_number.amber_soak_forecast_weight') | float(1.0))
-                       - (states('sensor.amber_average_daytime_house_load') | float(0)) %}
-            {{ [v, 0] | max | round(2) }}
-          required_headroom_pct: >
-            {% set v = (states('sensor.amber_solcast_10_forecast') | float(0)) * (states('input_number.amber_soak_forecast_weight') | float(1.0))
-                       - (states('sensor.amber_average_daytime_house_load') | float(0)) %}
-            {% set cap = states('input_number.amber_battery_capacity') | float(10.0) %}
-            {{ (([v, 0] | max) / cap * 100.0) | round(1) if cap > 0 else 0 }}
+          method: "{{ 'heat_aware' if use_heat else 'standard' }}"
+          heat_aware_status: "{{ heat.problem or 'Ready' }}"
+          solcast_kwh: "{{ standard.solcast }}"
+          weight: "{{ standard.weight }}"
+          house_load_kwh: "{{ standard.load }}"
+          battery_capacity_kwh: "{{ standard.cap }}"
+          max_target_soc: "{{ standard.max_t }}"
+          min_soc: "{{ standard.min_t }}"
+          expected_solar_to_batt_kwh: "{{ standard.room }}"
+          required_headroom_pct: "{{ standard.headroom }}"
 
   # Captures each engine run (event fired by amber_energy_dispatch_optimization_tiered) so the
   # dashboards read the engine's own decision instead of recomputing it. State = active_action.
   # 'rules' classifies every rule in priority order and lists each condition it checked:
   #   active / active_hysteresis (chosen; held only by exit hysteresis) / outranked / held /
   #   not_met / disabled, plus pass (gates) and armed / holding (holds and SOC guard).
+  # Each check has t (text), e (entry result) and x (exit result); none = not checked in that mode.
   # The classification uses the engine's booleans; 'checks' only explain them, and 'sync' is false
   # if the explanation ever disagrees with the engine.
-  - trigger:
-      - platform: event
+  - triggers:
+      - trigger: event
         event_type: amber_engine_evaluated
     sensor:
       - name: "Amber Engine Decision"
@@ -470,7 +671,7 @@ template:
                 'import_price': d.import_price, 'export_price': d.export_price,
                 'hysteresis': d.hysteresis, 'soc_hysteresis': d.soc_hysteresis,
                 'export_guard': d.export_guard, 'soak_target_soc': d.soak_target_soc,
-                'soak_min_soc': d.soak_min_soc, 'battery_full': d.battery_full,
+                'soak_min_soc': d.soak_min_soc, 'battery_full': d.battery_full, 'daylight': d.daylight,
                 'soak_window': d.soak_window, 'soak_clearing_price': d.soak_clearing_price,
                 'neg_feed_in_block': d.neg_feed_in_block, 'soak_done': d.soak_done,
                 'max_export_forecast': d.max_export_forecast,
@@ -482,10 +683,10 @@ template:
           rules: >
             {%- set d = trigger.event.data -%}
             {%- set act = d.action -%}
-            {%- set was = d.was or [] -%}
-            {%- set soc = d.soc | float(-1) -%}
-            {%- set imp = d.import_price | float(0) -%}
-            {%- set exp = d.export_price | float(0) -%}
+            {#- none = not available: SOC while the inverter is offline, prices and forecasts while Amber is -#}
+            {%- set soc = d.soc if d.inverter_online else none -%}
+            {%- set imp = d.import_price | float(none) -%}
+            {%- set exp = d.export_price | float(none) -%}
             {%- set h = d.hysteresis | float(0) -%}
             {%- set sh = d.soc_hysteresis | float(0) -%}
             {%- set guard = d.export_guard | float(10) -%}
@@ -497,30 +698,49 @@ template:
               'export_2': 'Export Tier 2', 'export_3': 'Export Tier 3',
               'holding_import': 'Predictive Import Hold', 'import_1': 'Import Tier 1',
               'import_2': 'Import Tier 2', 'idle': 'Idle'} -%}
+            {%- set icons = {'active': '🟢', 'active_hysteresis': '🟡', 'outranked': '🔵', 'held': '🟠', 'not_met': '⚪',
+                             'disabled': '⚫', 'armed': '🟣', 'holding': '🛑', 'pass': '✅'} -%}
             {%- macro f(v) -%}{{ '%g' | format(v | float(0) | round(1)) }}{%- endmacro -%}
-            {#- Boolean condition: same result on entry and exit -#}
-            {%- macro flag(ns, l, ok, t, raw=true) -%}
-              {%- set ns.c = ns.c + [{'l': l, 'k': 'flag', 'e': ok, 'x': ok, 'r': raw, 't': t}] -%}
+            {#- Both macros below append one condition to ns.c. raw=false: not part of the rule's entry result -#}
+            {#- Yes/no condition: same result on entry and exit -#}
+            {%- macro flag(ns, ok, t, raw=true) -%}
+              {%- set ns.c = ns.c + [{'e': ok, 'x': ok, 't': t, 'raw': raw, 'cmp': false}] -%}
             {%- endmacro -%}
-            {#- Threshold condition: en/ex are the entry/exit thresholds (none = not checked in that mode) -#}
-            {%- macro cmp(ns, l, v, u, op, en, opx, ex, raw=true) -%}
-              {%- set e = none if en is none else (v >= en if op == '≥' else v > en if op == '>' else v <= en if op == '≤' else v < en) -%}
-              {%- set x = none if ex is none else (v >= ex if opx == '≥' else v > ex if opx == '>' else v <= ex if opx == '≤' else v < ex) -%}
-              {%- set t = l ~ ' ' ~ f(v) ~ u
-                   ~ (' · ' ~ ('needs ' if opx is none else 'entry ') ~ op ~ ' ' ~ f(en) ~ u if en is not none else '')
-                   ~ (' · exit ' ~ opx ~ ' ' ~ f(ex) ~ u if ex is not none and (en is none or ex != en or opx != op) else '') -%}
-              {%- set ns.c = ns.c + [{'l': l, 'k': 'cmp', 'e': e, 'x': x, 'r': raw, 't': t}] -%}
+            {#- Threshold condition: en/ex are the entry/exit thresholds (none = not checked in that mode).
+                A missing value fails, except on exit with hold=true -#}
+            {%- macro cmp(ns, l, v, u, op, en, opx=none, ex=none, raw=true, hold=false) -%}
+              {%- if v is none -%}
+                {%- set e = none if en is none else false -%}
+                {%- set x = none if ex is none else hold -%}
+                {%- set t = l ~ ' unavailable' ~ (' · held until it returns' if hold else '') -%}
+              {%- else -%}
+                {%- set e = none if en is none else (v >= en if op == '≥' else v > en if op == '>' else v <= en if op == '≤' else v < en) -%}
+                {%- set x = none if ex is none else (v >= ex if opx == '≥' else v > ex if opx == '>' else v <= ex if opx == '≤' else v < ex) -%}
+                {%- set t = l ~ ' ' ~ f(v) ~ u
+                     ~ (' · ' ~ ('needs ' if opx is none else 'entry ') ~ op ~ ' ' ~ f(en) ~ u if en is not none else '')
+                     ~ (' · exit ' ~ opx ~ ' ' ~ f(ex) ~ u if ex is not none and (en is none or ex != en or opx != op) else '') -%}
+              {%- endif -%}
+              {%- set ns.c = ns.c + [{'e': e, 'x': x, 't': t, 'raw': raw, 'cmp': true}] -%}
+            {%- endmacro -%}
+            {#- Append a rule to the output, keeping only the parts of each check the dashboards show -#}
+            {%- macro add(ns, key, num, state, mode, summary, sync) -%}
+              {%- set o = namespace(checks=[]) -%}
+              {%- for c in ns.c -%}{%- set o.checks = o.checks + [{'t': c.t, 'e': c.e, 'x': c.x}] -%}{%- endfor -%}
+              {%- set ns.rules = ns.rules + [{'key': key, 'n': num, 'name': names[key], 'state': state, 'icon': icons[state],
+                   'mode': mode, 'summary': summary, 'sync': sync, 'checks': o.checks}] -%}
+              {%- set ns.c = [] -%}
             {%- endmacro -%}
             {#- Classify a dispatch rule from the engine's booleans; checks only explain it -#}
-            {%- macro rule(ns, key, num, on, a, r, blockers) -%}
-              {%- set w = key in was -%}
+            {%- macro rule(ns, key, num, on, blockers=[]) -%}
+              {%- set a, r = d.active[key], d.entry[key] -%}
+              {%- set w = key == d.was -%}
               {%- set m = namespace(a=true, r=true, fail=[], hyst=[], met=[]) -%}
               {%- for c in ns.c -%}
                 {%- set ok = c.x if w else c.e -%}
                 {%- if ok is not none and not ok -%}{%- set m.a = false -%}{%- set m.fail = m.fail + [c.t] -%}{%- endif -%}
-                {%- if c.r and c.e is not none and not c.e -%}{%- set m.r = false -%}{%- endif -%}
+                {%- if c.raw and c.e is not none and not c.e -%}{%- set m.r = false -%}{%- endif -%}
                 {%- if c.e is not none and not c.e and c.x is not false -%}{%- set m.hyst = m.hyst + [c.t] -%}{%- endif -%}
-                {%- if c.k == 'cmp' and ok -%}{%- set m.met = m.met + [c.t] -%}{%- endif -%}
+                {%- if c.cmp and ok -%}{%- set m.met = m.met + [c.t] -%}{%- endif -%}
               {%- endfor -%}
               {%- if not on -%}
                 {%- set s, sm = 'disabled', 'Switched off' -%}
@@ -537,15 +757,12 @@ template:
               {%- else -%}
                 {%- set s, sm = 'not_met', 'Not met: ' ~ m.fail | join('; ') -%}
               {%- endif -%}
-              {%- set ns.rules = ns.rules + [{'key': key, 'n': num, 'name': names[key], 'state': s, 'mode': 'exit' if w else 'entry',
-                   'summary': sm, 'sync': m.a == a and m.r == r, 'checks': ns.c}] -%}
-              {%- set ns.c = [] -%}
+              {{- add(ns, key, num, s, 'exit' if w else 'entry', sm, m.a == a and m.r == r) -}}
             {%- endmacro -%}
             {#- Classify a hold or guard: armed = conditions true; 'protects' = rules it would hold back -#}
             {%- macro hold(ns, key, num, on, a, protects) -%}
               {%- set m = namespace(fail=[]) -%}
               {%- for c in ns.c if not c.e -%}{%- set m.fail = m.fail + [c.t] -%}{%- endfor -%}
-              {%- set calc = m.fail | count == 0 -%}
               {%- if not on -%}
                 {%- set s, sm = 'disabled', 'Switched off' -%}
               {%- elif act == key -%}
@@ -557,111 +774,123 @@ template:
               {%- else -%}
                 {%- set s, sm = 'not_met', 'Not active: ' ~ m.fail | join('; ') -%}
               {%- endif -%}
-              {%- set ns.rules = ns.rules + [{'key': key, 'n': num, 'name': names[key], 'state': s, 'mode': 'entry',
-                   'summary': sm, 'sync': calc == a, 'checks': ns.c}] -%}
-              {%- set ns.c = [] -%}
+              {{- add(ns, key, num, s, 'entry', sm, (m.fail | count == 0) == a) -}}
+            {%- endmacro -%}
+            {#- Conditions shared by solar soak and the export tiers -#}
+            {%- macro export_gates(ns) -%}
+              {{- flag(ns, not d.active.curtailed, 'Curtailment ' ~ ('active' if d.active.curtailed else 'inactive')) -}}
+              {{- flag(ns, not d.export_hold, 'Predictive export hold ' ~ ('armed' if d.export_hold else 'inactive'), false) -}}
             {%- endmacro -%}
             {%- set ns = namespace(c=[], rules=[], exp_met=[], tiers_met=[], imp_met=[]) -%}
             {#- Rules whose entry criteria are met: what a hold or the SOC guard would hold back -#}
-            {%- for k in ['solar_soak', 'export_1', 'export_2', 'export_3'] if d[k ~ '_raw'] -%}
+            {%- for k in ['solar_soak', 'export_1', 'export_2', 'export_3'] if d.entry[k] -%}
               {%- set ns.exp_met = ns.exp_met + [names[k]] -%}
               {%- if k != 'solar_soak' -%}{%- set ns.tiers_met = ns.tiers_met + [names[k]] -%}{%- endif -%}
             {%- endfor -%}
-            {%- for k in ['import_1', 'import_2'] if d[k ~ '_raw'] -%}{%- set ns.imp_met = ns.imp_met + [names[k]] -%}{%- endfor -%}
+            {%- for k in ['import_1', 'import_2'] if d.entry[k] -%}{%- set ns.imp_met = ns.imp_met + [names[k]] -%}{%- endfor -%}
 
-            {#- 1–2. Gates -#}
-            {%- set ns.rules = ns.rules + [
-                 {'key': 'inverter_offline', 'n': 1, 'name': 'Inverter Online', 'mode': 'entry', 'sync': true, 'checks': [],
-                  'state': 'holding' if act == 'inverter_offline' else 'pass',
-                  'summary': 'Inverter offline: engine stops here and sends no commands' if act == 'inverter_offline' else 'Inverter connected'},
-                 {'key': 'disabled', 'n': 2, 'name': 'Master Switch', 'mode': 'entry', 'sync': true, 'checks': [],
-                  'state': 'holding' if act == 'disabled' else ('pass' if d.enabled else 'outranked'),
-                  'summary': 'Master switch off: engine returns the inverter to Normal and stops' if act == 'disabled'
-                             else ('Master switch on' if d.enabled else 'Master switch off (not reached: inverter offline)')}] -%}
+            {#- 1–2. Gates, named for the passing state -#}
+            {%- set offline = act == 'inverter_offline' -%}
+            {%- set gates = [
+                 ('inverter_offline', 'Inverter Online', 'holding' if offline else 'pass',
+                  'Inverter offline: engine stops here and sends no commands' if offline else 'Inverter connected'),
+                 ('disabled', 'Master Switch', 'holding' if act == 'disabled' else 'pass' if d.enabled else 'outranked',
+                  'Master switch off: engine returns the inverter to Normal and stops' if act == 'disabled'
+                  else 'Master switch on' if d.enabled else 'Master switch off (not reached: inverter offline)')] -%}
+            {%- for key, name, s, sm in gates -%}
+              {%- set ns.rules = ns.rules + [{'key': key, 'n': loop.index, 'name': name, 'state': s, 'icon': icons[s],
+                   'mode': 'entry', 'summary': sm, 'sync': true, 'checks': []}] -%}
+            {%- endfor -%}
 
             {#- 3. Negative import -#}
             {%- set on = is_state('input_boolean.amber_negative_import_enabled', 'on') -%}
             {%- set thr = states('input_number.amber_negative_import_price_threshold') | float(0) -%}
-            {{- flag(ns, 'Toggle', on, 'Negative import ' ~ ('enabled' if on else 'disabled')) -}}
+            {{- flag(ns, on, 'Negative import ' ~ ('enabled' if on else 'disabled')) -}}
             {{- cmp(ns, 'Import price', imp, 'c', '≤', thr, '≤', thr + h) -}}
             {{- cmp(ns, 'Battery room', soc, '%', '<', 98, '<', 100) -}}
-            {{- rule(ns, 'neg_import', 3, on, d.neg_import, d.neg_import_raw, []) -}}
+            {{- rule(ns, 'neg_import', 3, on) -}}
 
             {#- 4. Curtailment -#}
             {%- set on = is_state('input_boolean.amber_curtailment_enabled', 'on') -%}
             {%- set thr = states('input_number.amber_curtailment_price_threshold') | float(0) -%}
-            {{- flag(ns, 'Toggle', on, 'Curtailment ' ~ ('enabled' if on else 'disabled')) -}}
-            {%- set ns.c = ns.c + [{'l': 'Battery full', 'k': 'flag', 'e': d.battery_full, 'x': none, 'r': true,
+            {{- flag(ns, on, 'Curtailment ' ~ ('enabled' if on else 'disabled')) -}}
+            {{- flag(ns, d.daylight, 'Daylight' if d.daylight else 'After dark · no solar to curtail') -}}
+            {%- set ns.c = ns.c + [{'e': d.battery_full, 'x': none, 'raw': true, 'cmp': false,
                  't': 'Battery full flag ' ~ ('on' if d.battery_full else 'off') ~ ' · needed to enter only'}] -%}
-            {{- cmp(ns, 'Feed-in', exp, 'c', '≤', thr, '≤', thr + h) -}}
-            {{- rule(ns, 'curtailed', 4, on, d.curtailed, d.curtailed_raw, []) -}}
+            {{- cmp(ns, 'Feed-in', exp, 'c', '≤', thr, '≤', thr + h, hold=true) -}}
+            {{- rule(ns, 'curtailed', 4, on) -}}
 
             {#- 5. Predictive export hold -#}
             {%- set on = is_state('input_boolean.amber_predictive_export_hold', 'on') -%}
-            {%- set fc = d.max_export_forecast | float(0) -%}
-            {{- flag(ns, 'Toggle', on, 'Export hold ' ~ ('enabled' if on else 'disabled')) -}}
-            {{- cmp(ns, '12h max feed-in forecast', fc, 'c', '≥', states('input_number.amber_export_forecast_threshold') | float(99), none, none) -}}
-            {{- cmp(ns, 'Forecast beats live', fc, 'c', '>', exp + h, none, none) -}}
-            {{- cmp(ns, 'Live feed-in (release)', exp, 'c', '<', states('input_number.amber_export_absolute_override') | float(99), none, none) -}}
-            {{- hold(ns, 'holding_spike', 5, on, d.pred_exp_active, ns.exp_met) -}}
+            {%- set fc = d.max_export_forecast | float(none) -%}
+            {{- flag(ns, on, 'Export hold ' ~ ('enabled' if on else 'disabled')) -}}
+            {{- cmp(ns, '12h max feed-in forecast', fc, 'c', '≥', states('input_number.amber_export_forecast_threshold') | float(99)) -}}
+            {{- cmp(ns, 'Forecast beats live', fc, 'c', '>', exp + h if exp is not none else none) -}}
+            {{- cmp(ns, 'Live feed-in (release)', exp, 'c', '<', states('input_number.amber_export_absolute_override') | float(99)) -}}
+            {{- hold(ns, 'holding_spike', 5, on, d.export_hold, ns.exp_met) -}}
 
             {#- 6. Solar soak -#}
             {%- set on = is_state('input_boolean.amber_solar_soak_enabled', 'on') -%}
             {%- set tgt = d.soak_target_soc | float(20) -%}
             {%- set floor_soc = d.soak_min_soc | float(20) -%}
             {%- set min_p = states('input_number.amber_soak_min_pre_export_price') | float(0) -%}
-            {{- flag(ns, 'Not curtailed', not d.curtailed, 'Curtailment ' ~ ('active' if d.curtailed else 'inactive')) -}}
-            {{- flag(ns, 'No export hold', not d.pred_exp_active, 'Predictive export hold ' ~ ('armed' if d.pred_exp_active else 'inactive'), false) -}}
-            {{- flag(ns, 'Toggle', on, 'Solar soak ' ~ ('enabled' if on else 'disabled')) -}}
             {%- set clr = d.soak_clearing_price | float(none) -%}
-            {{- flag(ns, 'Pre-export window', d.soak_window, 'Pre-export window sensor ' ~ ('on' if d.soak_window else 'off')
-                 ~ (' · selling at or above ' ~ f(clr) ~ 'c' if clr is not none else '')) -}}
-            {{- flag(ns, 'Not done today', not d.soak_done, 'Soak ' ~ ('already completed today' if d.soak_done else 'not yet completed today')) -}}
+            {{- export_gates(ns) -}}
+            {{- flag(ns, on, 'Solar soak ' ~ ('enabled' if on else 'disabled')) -}}
+            {{- flag(ns, d.soak_window, 'Pre-export window '
+                 ~ ('open' if d.soak_window else 'closed')
+                 ~ ('' if clr is none else (' · selling at or above ' if d.soak_window else ' · waiting for ') ~ f(clr) ~ 'c')) -}}
+            {{- flag(ns, not d.soak_done, 'Soak ' ~ ('already completed today' if d.soak_done else 'not yet completed today')) -}}
             {{- cmp(ns, 'Feed-in', exp, 'c', '≥', min_p, '≥', min_p - h) -}}
             {{- cmp(ns, 'SOC above floor', soc, '%', '>', floor_soc, '>', floor_soc) -}}
-            {{- cmp(ns, 'SOC vs target', soc, '%', '≥', tgt + sh, '>', tgt) -}}
-            {{- rule(ns, 'solar_soak', 6, on, d.solar_soak, d.solar_soak_raw, ['holding_spike']) -}}
+            {%- if tgt + sh > 100 -%}
+              {#- Entry can never be met: the target leaves no surplus, so say that instead of "needs ≥ 105%" -#}
+              {%- set ns.c = ns.c + [{'e': false, 'x': soc is not none and soc > tgt, 'raw': true, 'cmp': true,
+                   't': 'Soak target ' ~ f(tgt) ~ '% leaves no surplus to sell'}] -%}
+            {%- else -%}
+              {{- cmp(ns, 'SOC vs target', soc, '%', '≥', tgt + sh, '>', tgt) -}}
+            {%- endif -%}
+            {{- rule(ns, 'solar_soak', 6, on, ['holding_spike']) -}}
 
             {#- 7. Export SOC guard -#}
-            {%- set tiers_met = ns.tiers_met -%}
-            {{- flag(ns, 'Export tier met', tiers_met | count > 0, 'Export tiers meeting entry: ' ~ (tiers_met | join(', ') or 'none')) -}}
-            {{- cmp(ns, 'SOC at/below guard', soc, '%', '≤', guard, none, none) -}}
-            {{- hold(ns, 'holding_soc_guard', 7, true, tiers_met | count > 0 and soc <= guard, tiers_met if soc <= guard else []) -}}
+            {%- set met = ns.tiers_met -%}
+            {{- flag(ns, met | count > 0, 'Export tiers meeting entry: ' ~ (met | join(', ') or 'none')) -}}
+            {{- cmp(ns, 'SOC at/below guard', soc, '%', '≤', guard) -}}
+            {{- hold(ns, 'holding_soc_guard', 7, true, met | count > 0 and soc <= guard, met if met and soc <= guard else []) -}}
 
             {#- 8–10. Export tiers -#}
             {%- for i in [1, 2, 3] -%}
               {%- set on = is_state('input_boolean.amber_export_tier_' ~ i ~ '_enabled', 'on') -%}
               {%- set t_soc = states('input_number.amber_export_soc_' ~ i) | float(100) -%}
               {%- set t_p = states('input_number.amber_export_price_' ~ i) | float(99) -%}
-              {{- flag(ns, 'Not curtailed', not d.curtailed, 'Curtailment ' ~ ('active' if d.curtailed else 'inactive')) -}}
-              {{- flag(ns, 'No export hold', not d.pred_exp_active, 'Predictive export hold ' ~ ('armed' if d.pred_exp_active else 'inactive'), false) -}}
-              {{- flag(ns, 'Toggle', on, 'Tier ' ~ i ~ (' enabled' if on else ' disabled')) -}}
+              {{- export_gates(ns) -}}
+              {{- flag(ns, on, 'Tier ' ~ i ~ (' enabled' if on else ' disabled')) -}}
               {{- cmp(ns, 'SOC', soc, '%', '≥', t_soc, '≥', t_soc - sh) -}}
               {{- cmp(ns, 'Feed-in', exp, 'c', '≥', t_p, '≥', t_p - h) -}}
-              {{- cmp(ns, 'SOC above guard', soc, '%', '>', none, '>', guard, false) -}}
-              {{- rule(ns, 'export_' ~ i, 7 + i, on, d['export_' ~ i], d['export_' ~ i ~ '_raw'], ['holding_spike', 'holding_soc_guard']) -}}
+              {{- cmp(ns, 'SOC above guard', soc, '%', '>', none, '>', guard, raw=false) -}}
+              {{- rule(ns, 'export_' ~ i, 7 + i, on, ['holding_spike', 'holding_soc_guard']) -}}
             {%- endfor -%}
 
             {#- 11. Predictive import hold -#}
             {%- set on = is_state('input_boolean.amber_predictive_import_hold', 'on') -%}
-            {%- set fc = d.min_import_forecast | float(0) -%}
-            {{- flag(ns, 'Toggle', on, 'Import hold ' ~ ('enabled' if on else 'disabled')) -}}
-            {{- cmp(ns, '12h min import forecast', fc, 'c', '≤', states('input_number.amber_import_forecast_threshold') | float(-99), none, none) -}}
-            {{- cmp(ns, 'Forecast beats live', fc, 'c', '<', imp - h, none, none) -}}
-            {{- cmp(ns, 'Live import (release)', imp, 'c', '>', states('input_number.amber_import_absolute_override') | float(-99), none, none) -}}
-            {{- hold(ns, 'holding_import', 11, on, d.pred_imp_active, ns.imp_met) -}}
+            {%- set fc = d.min_import_forecast | float(none) -%}
+            {{- flag(ns, on, 'Import hold ' ~ ('enabled' if on else 'disabled')) -}}
+            {{- cmp(ns, '12h min import forecast', fc, 'c', '≤', states('input_number.amber_import_forecast_threshold') | float(-99)) -}}
+            {{- cmp(ns, 'Forecast beats live', fc, 'c', '<', imp - h if imp is not none else none) -}}
+            {{- cmp(ns, 'Live import (release)', imp, 'c', '>', states('input_number.amber_import_absolute_override') | float(-99)) -}}
+            {{- hold(ns, 'holding_import', 11, on, d.import_hold, ns.imp_met) -}}
 
             {#- 12–13. Import tiers -#}
             {%- for i in [1, 2] -%}
               {%- set on = is_state('input_boolean.amber_import_tier_' ~ i ~ '_enabled', 'on') -%}
               {%- set t_soc = states('input_number.amber_import_soc_' ~ i) | float(0) -%}
               {%- set t_p = states('input_number.amber_import_price_' ~ i) | float(-99) -%}
-              {{- flag(ns, 'No import hold', not d.pred_imp_active, 'Predictive import hold ' ~ ('armed' if d.pred_imp_active else 'inactive'), false) -}}
-              {{- flag(ns, 'Toggle', on, 'Tier ' ~ i ~ (' enabled' if on else ' disabled')) -}}
-              {{- flag(ns, 'SOC in range', soc >= 0 and soc < 98, 'SOC ' ~ f(soc) ~ '% · must be 0–98%') -}}
+              {{- flag(ns, not d.import_hold, 'Predictive import hold ' ~ ('armed' if d.import_hold else 'inactive'), false) -}}
+              {{- flag(ns, on, 'Tier ' ~ i ~ (' enabled' if on else ' disabled')) -}}
+              {{- cmp(ns, 'Battery room', soc, '%', '<', 98, '<', 98) -}}
               {{- cmp(ns, 'SOC', soc, '%', '≤', t_soc, '≤', t_soc + sh) -}}
               {{- cmp(ns, 'Import price', imp, 'c', '≤', t_p, '≤', t_p + h) -}}
-              {{- rule(ns, 'import_' ~ i, 11 + i, on, d['import_' ~ i], d['import_' ~ i ~ '_raw'], ['holding_import']) -}}
+              {{- rule(ns, 'import_' ~ i, 11 + i, on, ['holding_import']) -}}
             {%- endfor -%}
             {{- ns.rules -}}
 
@@ -672,7 +901,9 @@ template:
 input_number:
 
   # --- EXPORT TIERS (Selling to Grid) ------------------------------------
-  # Tier 1: requires the highest SOC — activates at the most aggressive price
+  # A tier sells when SOC and feed-in are both at or above its settings. Pair a high SOC with a
+  # moderate price and a low SOC with a high price, so the last of the battery only goes to spikes.
+  # The lowest-numbered matching tier is the one shown; all three discharge the same way.
   amber_export_soc_1:
     name: Export Tier 1 Minimum SOC
     min: 0
@@ -688,7 +919,6 @@ input_number:
     mode: box
     unit_of_measurement: "c/kWh"
 
-  # Tier 2: mid SOC requirement, mid price threshold
   amber_export_soc_2:
     name: Export Tier 2 Minimum SOC
     min: 0
@@ -704,7 +934,6 @@ input_number:
     mode: box
     unit_of_measurement: "c/kWh"
 
-  # Tier 3: lowest SOC requirement, lowest price threshold
   amber_export_soc_3:
     name: Export Tier 3 Minimum SOC
     min: 0
@@ -721,7 +950,7 @@ input_number:
     unit_of_measurement: "c/kWh"
 
   # --- IMPORT TIERS (Charging from Grid) ---------------------------------
-  # Tier 1: triggers at the lowest SOC and cheapest import price
+  # A tier charges when SOC and import price are both at or below its settings
   amber_import_soc_1:
     name: Import Tier 1 Maximum SOC
     min: 0
@@ -737,7 +966,6 @@ input_number:
     mode: box
     unit_of_measurement: "c/kWh"
 
-  # Tier 2: mid SOC and slightly higher price ceiling
   amber_import_soc_2:
     name: Import Tier 2 Maximum SOC
     min: 0
@@ -753,6 +981,7 @@ input_number:
     mode: box
     unit_of_measurement: "c/kWh"
 
+  # Negative import: at or below this price PV is switched off and the grid charges the battery
   amber_negative_import_price_threshold:
     name: Negative Import Maximum Price
     min: -500
@@ -900,7 +1129,37 @@ input_number:
     mode: box
     unit_of_measurement: "min"
 
-  # Feed-in price below which solar export curtailment is triggered
+  # --- HEAT-AWARE SOAK TARGET -------------------------------------------
+  # Extra daytime house load for each degree of forecast maximum above the threshold (1.5 suggested)
+  amber_soak_heat_load_rate:
+    name: Heat Load per Degree
+    min: 0
+    max: 5
+    step: 0.1
+    mode: box
+    unit_of_measurement: "kWh/°C"
+
+  # Forecast maximum above which the aircon starts to add load (30 suggested)
+  amber_soak_heat_threshold:
+    name: Heat Load Threshold
+    min: 15
+    max: 45
+    step: 1
+    mode: box
+    unit_of_measurement: "°C"
+
+  # Most solar the system can realistically produce in a day, whatever Solcast forecasts. Set it to
+  # your best recent clear day. The heat-aware target stays unavailable while this is 0.
+  amber_soak_solar_cap:
+    name: Daily Solar Cap
+    min: 0
+    max: 200
+    step: 1
+    mode: box
+    unit_of_measurement: "kWh"
+
+  # --- CURTAILMENT --------------------------------------------------------
+  # With the battery full, exports stop when feed-in is at or below this price
   amber_curtailment_price_threshold:
     name: Curtailment Feed-in Price Threshold
     min: -200
@@ -908,6 +1167,17 @@ input_number:
     step: 1
     mode: box
     unit_of_measurement: "c/kWh"
+
+  # While feed-in is negative, exports are only blocked at or above this battery SOC. Below it the
+  # battery takes the spare solar, so the export limit is left alone. 0 blocks at any SOC.
+  # Recommended: 85, or lower if solar exceeds the battery's charge rate.
+  amber_negative_feed_in_min_soc:
+    name: Block Negative Feed-in Exports From SOC
+    min: 0
+    max: 100
+    step: 1
+    mode: box
+    unit_of_measurement: "%"
 
 # ---------------------------------------------------------------------------
 # INPUT BOOLEANS — Feature toggles
@@ -956,6 +1226,9 @@ input_boolean:
   amber_solar_soak_enabled:
     name: Enable Predictive Solar Soaking
     icon: mdi:solar-power-variant
+  amber_soak_heat_aware_enabled:
+    name: Use Heat-Aware Soak Target
+    icon: mdi:sun-thermometer
   amber_curtailment_enabled:
     name: Enable Negative Price Curtailment
     icon: mdi:shield-sun
@@ -967,8 +1240,9 @@ input_boolean:
 # INPUT TEXT — Status display
 # ---------------------------------------------------------------------------
 input_text:
-  # Displays the currently active automation state on the dashboard.
-  # Updated on every automation run; used to suppress duplicate notifications.
+  # The engine's last action in words. It is also the engine's memory: the next run reads it to know
+  # which rule was active (hysteresis) and whether to notify. 'initial' resets it on a Home Assistant
+  # restart, which matches the inverter because AlphaESS resets any dispatch at startup.
   amber_active_tier_status:
     name: Current Automation Status
     initial: "🟢 Idle (Normal Mode)"
@@ -977,39 +1251,46 @@ input_text:
 # AUTOMATION
 # ---------------------------------------------------------------------------
 automation:
+  # Solar soak runs once per cycle: 'completed today' blocks a second pre-export. This automation
+  # clears it for the next cycle, sets it at the 10:30 cutoff, and reopens a finished soak when a new
+  # target leaves surplus to sell.
   - id: amber_solar_soak_daily_cycle_manager
     alias: "Amber Solar Soak Daily Cycle Manager"
-    trigger:
-      - platform: time
-        at: "16:00:00"
+    description: >
+      Resets the daily solar soak latch after the 16:05 target calculation, closes it at the 10:30
+      cutoff, and reopens it if a recalculated target leaves surplus to pre-export.
+    triggers:
+      # 5 s after the 16:05 target calculation, so the new cycle never starts on the old target
+      - trigger: time
+        at: "16:05:05"
         id: "cycle_reset"
-      - platform: time
+      - trigger: time
         at: "00:01:05"
         id: "soak_recheck"
-      - platform: time
+      - trigger: time
         at: "06:00:05"
         id: "soak_recheck"
-      - platform: state
+      - trigger: state
         entity_id: sensor.amber_solar_soak_target_soc
         id: "target_change"
-      - platform: time
+      - trigger: time
         at: "10:30:00"
         id: "daytime_cutoff"
-      - platform: homeassistant
+      - trigger: homeassistant
         event: start
         id: "startup"
-    action:
+    actions:
       - choose:
-          # Daily 16:00 cycle reset for the upcoming day
+          # Reset for the upcoming solar day
           - conditions:
               - condition: trigger
                 id: "cycle_reset"
             sequence:
-              - service: input_boolean.turn_off
+              - action: input_boolean.turn_off
                 target:
                   entity_id: input_boolean.amber_solar_soak_completed_today
 
-          # Daytime cutoff (10:30) or Startup during solar absorption hours (10:30–16:00)
+          # Daytime cutoff (10:30), or startup during solar absorption hours (10:30–16:00)
           - conditions:
               - or:
                   - condition: trigger
@@ -1017,27 +1298,20 @@ automation:
                   - and:
                       - condition: trigger
                         id: "startup"
-                      - condition: template
-                        value_template: >
-                          {{ today_at("10:30") <= now() < today_at("16:00") }}
+                      - condition: time
+                        after: "10:30:00"
+                        before: "16:00:00"
             sequence:
-              - service: input_boolean.turn_on
+              - action: input_boolean.turn_on
                 target:
                   entity_id: input_boolean.amber_solar_soak_completed_today
 
-          # Soak recheck at 00:01:05 / 06:00:05, target change, or Startup during soak window (< 10:30 or >= 16:00)
+          # Everything else (rechecks, a changed target, startup) can only reopen a finished soak
+          # during the pre-export window (16:00–10:30)
           - conditions:
-              - or:
-                  - condition: trigger
-                    id:
-                      - "soak_recheck"
-                      - "target_change"
-                  - and:
-                      - condition: trigger
-                        id: "startup"
-                      - condition: template
-                        value_template: >
-                          {{ now() < today_at("10:30") or now() >= today_at("16:00") }}
+              - condition: time
+                after: "16:00:00"
+                before: "10:30:00"
             sequence:
               # On startup, wait for Modbus inverter connectivity to establish valid battery telemetry
               - if:
@@ -1048,37 +1322,36 @@ automation:
                     timeout: "00:00:30"
                     continue_on_timeout: true
               - if:
+                  - condition: state
+                    entity_id: input_boolean.amber_solar_soak_completed_today
+                    state: "on"
                   - condition: template
                     value_template: >
                       {% set soc = states('sensor.alphaess_soc_battery') | float(0) %}
                       {% set target = states('sensor.amber_solar_soak_target_soc') | float(100) %}
-                      {% set max_target = states('input_number.amber_soak_max_target_soc') | float(100) %}
-                      {% set min_soak = states('input_number.amber_soak_min_soc') | float(50) %}
-                      {% set hysteresis = states('input_number.amber_soc_hysteresis') | float(5) %}
-                      {{ is_state('input_boolean.amber_solar_soak_completed_today', 'on')
-                         and target < max_target
-                         and soc > (target + hysteresis)
-                         and soc > min_soak
-                         and (now() < today_at("10:30") or now() >= today_at("16:00")) }}
+                      {{ target < states('input_number.amber_soak_max_target_soc') | float(100)
+                         and soc > target + states('input_number.amber_soc_hysteresis') | float(5)
+                         and soc > states('input_number.amber_soak_min_soc') | float(50) }}
                 then:
-                  - service: input_boolean.turn_off
+                  - action: input_boolean.turn_off
                     target:
                       entity_id: input_boolean.amber_solar_soak_completed_today
 
   - id: amber_house_load_tariff_switch
     alias: "Amber House Load Tariff Switch"
-    trigger:
-      - platform: sun
+    description: Switches the house load meter to its day tariff at sunrise and its night tariff at sunset.
+    triggers:
+      - trigger: sun
         event: sunrise
         id: 'day'
-      - platform: sun
+      - trigger: sun
         event: sunset
         id: 'night'
-      - platform: homeassistant
+      - trigger: homeassistant
         event: start
         id: 'startup'
-    action:
-      - service: select.select_option
+    actions:
+      - action: select.select_option
         target:
           entity_id: select.amber_house_load_split
         data:
@@ -1088,6 +1361,40 @@ automation:
             {% else %}
               {{ 'day' if is_state('sun.sun', 'above_horizon') else 'night' }}
             {% endif %}
+
+  # Safety net for the engine's single-write return to Normal: if the inverter still reports a
+  # dispatch 30 s after it was switched off, the reset did not get through, so send it again.
+  # Writes nothing when the first reset worked.
+  - id: amber_dispatch_reset_check
+    alias: "Amber Dispatch Reset Check"
+    description: Repeats the dispatch reset if the inverter is still dispatching 30 seconds after it was switched off.
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.alphaess_helper_dispatch
+        from: "on"
+        to: "off"
+        for: "00:00:30"
+    conditions:
+      - condition: state
+        entity_id: binary_sensor.alphaess_inverter_connected
+        state: "on"
+      - condition: state
+        entity_id: sensor.alphaess_dispatch_start
+        state: "1"
+      # A manual AlphaESS dispatch started in the meantime is not a failed reset
+      - condition: state
+        entity_id:
+          - input_boolean.alphaess_helper_force_charging
+          - input_boolean.alphaess_helper_force_discharging
+          - input_boolean.alphaess_helper_force_export
+          - input_boolean.alphaess_helper_force_import
+          - input_boolean.alphaess_helper_excess_export
+          - input_boolean.alphaess_helper_peak_shaving
+        state: "off"
+    actions:
+      - action: input_button.press
+        target:
+          entity_id: input_button.alphaess_helper_dispatch_reset_full
 
   - id: amber_energy_dispatch_optimization_tiered
     alias: "Amber Energy Dispatch Optimization Tiered"
@@ -1099,15 +1406,19 @@ automation:
       Mode 6 for full-power grid force-charging; and returns to Mode 5 for
       self-consumption / curtailment. Runs on price, SOC, or forecast changes.
     mode: restart
+    # One price tick starts several runs that 'restart' then cancels; keep enough traces to still
+    # find the run that acted.
+    trace:
+      stored_traces: 20
 
-    trigger:
+    triggers:
       # Inverter connectivity transitions — react immediately when inverter goes offline or recovers
-      - platform: state
+      - trigger: state
         entity_id: binary_sensor.alphaess_inverter_connected
 
-      # Price, SOC, and Forecast changes — react to real updates only; ignore unavailable/unknown
+      # Price, SOC and soak changes — react to real updates only; ignore unavailable/unknown
       # (e.g. on HA startup or sensor outage) to prevent spurious dispatch commands.
-      - platform: state
+      - trigger: state
         entity_id:
           - sensor.amber_express_home_general_price   # ← update if your site name differs
           - sensor.amber_express_home_feed_in_price   # ← update if your site name differs
@@ -1115,14 +1426,22 @@ automation:
           - sensor.amber_solar_soak_target_soc
           - sensor.amber_negative_export_forecast_12h
           - sensor.alphaess_battery_full
+        not_to:
+          - "unknown"
+          - "unavailable"
+
+      # 12-hour forecasts — only the predictive holds use them (see conditions)
+      - trigger: state
+        entity_id:
           - sensor.amber_max_export_forecast_12h
           - sensor.amber_min_import_forecast_12h
         not_to:
           - "unknown"
           - "unavailable"
+        id: forecast
 
       # Feature toggles — react to any change (on/off has no unavailable state)
-      - platform: state
+      - trigger: state
         entity_id:
           - input_boolean.amber_automation_enabled
           - input_boolean.amber_export_tier_1_enabled
@@ -1138,7 +1457,7 @@ automation:
           - input_boolean.amber_solar_soak_completed_today
 
       # Threshold changes — re-evaluate immediately when any rule is adjusted from the dashboard
-      - platform: state
+      - trigger: state
         entity_id:
           - input_number.amber_export_soc_1
           - input_number.amber_export_price_1
@@ -1166,36 +1485,49 @@ automation:
           - input_number.amber_soak_min_pre_export_price
           - input_number.amber_soak_min_dwell
           - input_number.amber_curtailment_price_threshold
+          - input_number.amber_negative_feed_in_min_soc
+
+      # Sunrise and sunset — export blocks only apply in daylight
+      - trigger: state
+        entity_id: sun.sun
+        to:
+          - above_horizon
+          - below_horizon
 
       # Periodic safety check & keep-alive refresh — fires every 15 min.
       # Ensures continuous dispatches are kept alive before the 60-min timer expires.
-      - platform: time_pattern
+      - trigger: time_pattern
         minutes: "/15"
 
       # Immediate re-arm if the integration turns off dispatch while an export/import tier is active
-      - platform: state
+      - trigger: state
         entity_id: input_boolean.alphaess_helper_dispatch
         to: "off"
         id: dispatch_off
 
       # Pre-emptive re-arm: Trigger when the dispatch timer has less than 5 minutes remaining
-      - platform: template
+      - trigger: template
         value_template: >
           {{ states('timer.alphaess_helper_dispatch_timer') == 'active' and
              state_attr('timer.alphaess_helper_dispatch_timer', 'finishes_at') is not none and
              (as_timestamp(state_attr('timer.alphaess_helper_dispatch_timer', 'finishes_at')) - as_timestamp(now())) < 300 }}
 
-    # Only re-arm on a dispatch turn-off during an active dispatch state. The status is written
-    # before any hardware step, so the engine's own turn-off (when returning to normal) fails
-    # this check and does not restart the run mid-sequence. Conditions are evaluated before
-    # 'mode: restart' cancels the running instance.
-    condition:
-      - condition: template
-        value_template: >
-          {{ trigger.id != 'dispatch_off' or
-             states('input_text.amber_active_tier_status') is search('Exporting|Importing|Solar Soak|Grid Drawing') }}
+    # Checked before 'mode: restart' cancels the running instance, so a skipped trigger never
+    # interrupts a run in progress.
+    conditions:
+      # Only re-arm on a dispatch turn-off during an active dispatch state. The status is written
+      # before any hardware step, so the engine's own turn-off (when returning to normal) fails
+      # this check and does not restart the run mid-sequence.
+      - >
+        {{ trigger.id != 'dispatch_off' or
+           states('input_text.amber_active_tier_status') is search('Exporting|Importing|Solar Soak|Grid Drawing') }}
+      # A new 12-hour forecast changes nothing while both predictive holds are off
+      - >
+        {{ trigger.id != 'forecast' or
+           is_state('input_boolean.amber_predictive_export_hold', 'on') or
+           is_state('input_boolean.amber_predictive_import_hold', 'on') }}
 
-    action:
+    actions:
       # Debounce trailing-edge: Amber Express & Solcast update multiple price, forecast,
       # and tariff sensors within a few milliseconds of each other. With 'mode: restart',
       # this 2-second delay cancels intermediate trigger executions and lets all sensor
@@ -1203,225 +1535,162 @@ automation:
       - delay: "00:00:02"
 
       - variables:
-          # Inverter Connectivity Check
+          # --- LOOKUP TABLES ---
+          # Status text per action. It is stored in input_text.amber_active_tier_status and read back
+          # on the next run, so every text must be unique and must never contain live values
+          # (a changing price would resend the notification each time).
+          status_texts:
+            inverter_offline: "⚠️ Inverter Offline (Modbus Error)"
+            disabled: "🔴 Automation Disabled"
+            neg_import: "📥 Grid Drawing (Negative Import Price)"
+            curtailed: "🛑 Solar Curtailed"
+            holding_spike: "🛑 Holding Exports (Spike Forecasted!)"
+            solar_soak: "☀️ Solar Soak Pre-Export Active"
+            holding_soc_guard: "🛑 Export Blocked (SOC Guard Active)"
+            export_1: "📤 Exporting (Tier 1)"
+            export_2: "📤 Exporting (Tier 2)"
+            export_3: "📤 Exporting (Tier 3)"
+            holding_import: "🛑 Holding Imports (Drop Forecasted!)"
+            import_1: "📥 Importing (Tier 1)"
+            import_2: "📥 Importing (Tier 2)"
+            idle: "🟢 Idle (Normal Mode)"
+          # Inverter dispatch mode per action. Anything not listed runs in Normal Mode (5), which
+          # means no forced dispatch.
+          dispatch_modes:
+            neg_import: "Maximise Consumption (7)"
+            solar_soak: "Maximise Output (4)"
+            export_1: "Maximise Output (4)"
+            export_2: "Maximise Output (4)"
+            export_3: "Maximise Output (4)"
+            import_1: "Optimise Consumption (6)"
+            import_2: "Optimise Consumption (6)"
+
+          # --- 1. INPUTS ---
           inverter_online: "{{ is_state('binary_sensor.alphaess_inverter_connected', 'on') }}"
-
-          # Last dispatch write across boolean, duration and mode helpers (a mode change while
-          # dispatching makes the integration re-dispatch, which counts as a refresh)
-          last_dispatch_refresh: >
-            {{ [
-                 states.input_boolean.alphaess_helper_dispatch.last_changed | as_timestamp(0),
-                 states.input_number.alphaess_helper_dispatch_duration.last_changed | as_timestamp(0),
-                 states.input_select.alphaess_helper_dispatch_mode.last_changed | as_timestamp(0)
-               ] | max }}
-
-          # 1. Fetch current states (guarded against missing/offline inverter)
+          enabled: "{{ is_state('input_boolean.amber_automation_enabled', 'on') }}"
           soc: "{{ states('sensor.alphaess_soc_battery') | float(-1) if inverter_online else -1 }}"
-          import_price: "{{ (states('sensor.amber_express_home_general_price') | float(0)) * 100 }}"
-          export_price: "{{ (states('sensor.amber_express_home_feed_in_price') | float(0)) * 100 }}"
+          # Live prices in c/kWh, or none while Amber is unavailable. A missing price must never read
+          # as 0c (that would start grid charging), so every price rule checks for none first.
+          # Rounded so that 0.07 $/kWh (7.000000000000001c) still meets a 7c threshold.
+          import_price: >
+            {% set p = states('sensor.amber_express_home_general_price') | float(none) %}
+            {{ (p * 100) | round(2) if p is not none else none }}
+          export_price: >
+            {% set p = states('sensor.amber_express_home_feed_in_price') | float(none) %}
+            {{ (p * 100) | round(2) if p is not none else none }}
+          max_export_forecast: "{{ states('sensor.amber_max_export_forecast_12h') | float(none) }}"
+          min_import_forecast: "{{ states('sensor.amber_min_import_forecast_12h') | float(none) }}"
+          battery_full: "{{ is_state('sensor.alphaess_battery_full', ['true', 'True', 'on']) }}"
+          # After sunset there is no solar to stop exporting. An unknown sun state counts as daylight.
+          daylight: "{{ not is_state('sun.sun', 'below_horizon') }}"
           hysteresis: "{{ states('input_number.amber_price_hysteresis') | float(0) }}"
           soc_hysteresis: "{{ states('input_number.amber_soc_hysteresis') | float(0) }}"
           export_guard: "{{ states('input_number.amber_export_min_soc_guard') | float(10) }}"
-          enabled: "{{ is_state('input_boolean.amber_automation_enabled', 'on') }}"
+
+          # --- 2. PREVIOUS ACTION ---
+          # The rule chosen by the last run is judged on its exit thresholds (entry relaxed by the
+          # hysteresis); every other rule is judged on its entry thresholds.
           current_status: "{{ states('input_text.amber_active_tier_status') }}"
+          was: "{{ status_texts.items() | selectattr(1, 'eq', current_status) | map(attribute=0) | first | default('idle') }}"
 
-          # 2. Detect which tier/state is currently active (used for asymmetric hysteresis).
-          currently_exporting_t1: "{{ 'Exporting (Tier 1)' in current_status }}"
-          currently_exporting_t2: "{{ 'Exporting (Tier 2)' in current_status }}"
-          currently_exporting_t3: "{{ 'Exporting (Tier 3)' in current_status }}"
-          currently_importing_t1: "{{ 'Importing (Tier 1)' in current_status }}"
-          currently_importing_t2: "{{ 'Importing (Tier 2)' in current_status }}"
-          currently_soaking: "{{ 'Solar Soak' in current_status }}"
-          currently_curtailed: "{{ 'Solar Curtailed' in current_status }}"
-          currently_neg_import: "{{ 'Grid Drawing' in current_status }}"
+          # The rules below omit the enabled/inverter_online checks: active_action evaluates both
+          # first, so the rules only matter once both are true. '*_entry' is true when the entry
+          # thresholds are met, whatever the previous action; '*_active' also allows for hysteresis.
 
-          # Rule variables below omit the enabled/inverter_online checks: active_action
-          # evaluates both first, so the rules only matter once both are true.
-
-          # 3. Negative Price Curtailment Check
-          # Entry needs the battery full and feed-in at or below threshold. Once curtailed, it holds
-          # until feed-in rises above threshold + hysteresis (battery-full flicker no longer exits;
-          # PV still charges the battery in Normal mode with the feed limit at 0).
-          curtailment_active: >
-            {% set thresh = states('input_number.amber_curtailment_price_threshold') | float(0.00) %}
-            {{ is_state('input_boolean.amber_curtailment_enabled', 'on') and (
-                 (currently_curtailed and export_price <= thresh + hysteresis)
-                 or
-                 (is_state('sensor.alphaess_battery_full', ['true', 'True', 'on']) and export_price <= thresh)
-               ) }}
-
-          # 4. Predictive Hold Logic (with absolute overrides)
-          # Holds only while the forecast extreme beats the live price by more than the hysteresis,
-          # so a spike/drop that is already happening is not held back waiting for itself.
-          pred_exp_active: >
-            {% set fcst = states('sensor.amber_max_export_forecast_12h') | float(0) %}
-            {{ is_state('input_boolean.amber_predictive_export_hold', 'on')
-               and fcst >= states('input_number.amber_export_forecast_threshold') | float(99)
-               and fcst > export_price + hysteresis
-               and export_price < states('input_number.amber_export_absolute_override') | float(99) }}
-
-          pred_imp_active: >
-            {% set fcst = states('sensor.amber_min_import_forecast_12h') | float(0) %}
-            {{ is_state('input_boolean.amber_predictive_import_hold', 'on')
-               and fcst <= states('input_number.amber_import_forecast_threshold') | float(-99)
-               and fcst < import_price - hysteresis
-               and import_price > states('input_number.amber_import_absolute_override') | float(-99) }}
-
-          # 4.5 Negative Import Price (Highest Priority)
+          # --- 3. NEGATIVE IMPORT (highest priority) ---
           # Only while the battery has room: entry below 98% SOC, held until 100%. Once full, drawing
           # from the grid only covers house load, and curtailment (PV on, feed limit 0) takes over.
+          neg_import_entry: >
+            {{ is_state('input_boolean.amber_negative_import_enabled', 'on')
+               and import_price is not none and 0 <= soc < 98
+               and import_price <= states('input_number.amber_negative_import_price_threshold') | float(0) }}
           neg_import_active: >
-            {{ is_state('input_boolean.amber_negative_import_enabled', 'on') and soc >= 0 and (
-              (currently_neg_import and soc < 100
-               and import_price <= (states('input_number.amber_negative_import_price_threshold')|float(0) + hysteresis))
-              or
-              (not currently_neg_import and soc < 98
-               and import_price <= states('input_number.amber_negative_import_price_threshold')|float(0))
-            ) }}
+            {{ neg_import_entry if was != 'neg_import' else
+               is_state('input_boolean.amber_negative_import_enabled', 'on')
+               and import_price is not none and 0 <= soc < 100
+               and import_price <= states('input_number.amber_negative_import_price_threshold') | float(0) + hysteresis }}
 
-          # 5. Solar Soak Pre-Export Logic
+          # --- 4. CURTAILMENT ---
+          # Entry needs the battery full and feed-in at or below threshold. Once curtailed, it holds
+          # until feed-in rises above threshold + hysteresis (battery-full flicker no longer exits;
+          # PV still charges the battery in Normal mode with the feed limit at 0). It also holds
+          # through a price outage, because lifting it could export at a negative price. Daylight only.
+          curtailment_entry: >
+            {{ is_state('input_boolean.amber_curtailment_enabled', 'on') and daylight and battery_full
+               and export_price is not none
+               and export_price <= states('input_number.amber_curtailment_price_threshold') | float(0) }}
+          curtailment_active: >
+            {{ curtailment_entry or (
+                 was == 'curtailed' and is_state('input_boolean.amber_curtailment_enabled', 'on') and daylight
+                 and (export_price is none
+                      or export_price <= states('input_number.amber_curtailment_price_threshold') | float(0) + hysteresis)) }}
+
+          # --- 5. PREDICTIVE HOLDS (with absolute overrides) ---
+          # Hold only while the forecast extreme beats the live price by more than the hysteresis,
+          # so a spike/drop that is already happening is not held back waiting for itself.
+          export_hold_active: >
+            {{ is_state('input_boolean.amber_predictive_export_hold', 'on')
+               and max_export_forecast is not none and export_price is not none
+               and max_export_forecast >= states('input_number.amber_export_forecast_threshold') | float(99)
+               and max_export_forecast > export_price + hysteresis
+               and export_price < states('input_number.amber_export_absolute_override') | float(99) }}
+          import_hold_active: >
+            {{ is_state('input_boolean.amber_predictive_import_hold', 'on')
+               and min_import_forecast is not none and import_price is not none
+               and min_import_forecast <= states('input_number.amber_import_forecast_threshold') | float(-99)
+               and min_import_forecast < import_price - hysteresis
+               and import_price > states('input_number.amber_import_absolute_override') | float(-99) }}
+
+          # --- 6. SOLAR SOAK PRE-EXPORT ---
           soak_target_soc: "{{ states('sensor.amber_solar_soak_target_soc') | float(20) }}"
           soak_min_soc: "{{ states('input_number.amber_soak_min_soc') | float(20) }}"
-          soak_exp_active: >
-            {{ not curtailment_active and not pred_exp_active
-               and is_state('input_boolean.amber_solar_soak_enabled', 'on')
-               and is_state('sensor.amber_negative_export_forecast_12h', 'on')
-               and is_state('input_boolean.amber_solar_soak_completed_today', 'off')
-               and export_price >= (states('input_number.amber_soak_min_pre_export_price')|float(0.00) - (hysteresis if currently_soaking else 0))
-               and soc > soak_min_soc
-               and (
-                 (currently_soaking and soc > soak_target_soc)
-                 or
-                 (not currently_soaking and soc >= (soak_target_soc + soc_hysteresis))
-               ) }}
+          soak_window: "{{ is_state('sensor.amber_negative_export_forecast_12h', 'on') }}"
+          soak_done: "{{ not is_state('input_boolean.amber_solar_soak_completed_today', 'off') }}"
+          # Conditions that are the same on entry and exit
+          soak_allowed: >
+            {{ is_state('input_boolean.amber_solar_soak_enabled', 'on') and soak_window and not soak_done
+               and not curtailment_active and export_price is not none and soc > soak_min_soc }}
+          soak_entry: >
+            {{ soak_allowed and soc >= soak_target_soc + soc_hysteresis
+               and export_price >= states('input_number.amber_soak_min_pre_export_price') | float(0) }}
+          soak_active: >
+            {{ not export_hold_active and (soak_entry if was != 'solar_soak' else
+                 soak_allowed and soc > soak_target_soc
+                 and export_price >= states('input_number.amber_soak_min_pre_export_price') | float(0) - hysteresis) }}
 
-          # 6. Evaluate export and import tier rules (blocked if curtailment is active)
-          t1_exp: >
-            {{ not curtailment_active and not pred_exp_active
-               and is_state('input_boolean.amber_export_tier_1_enabled', 'on')
-               and (
-                 (currently_exporting_t1
-                  and soc > export_guard
-                  and soc >= (states('input_number.amber_export_soc_1')|float(100) - soc_hysteresis)
-                  and export_price >= (states('input_number.amber_export_price_1')|float(99) - hysteresis))
-                 or
-                 (not currently_exporting_t1
-                  and soc >= states('input_number.amber_export_soc_1')|float(100)
-                  and export_price >= states('input_number.amber_export_price_1')|float(99))
-               ) }}
+          # --- 7. EXPORT AND IMPORT TIERS ---
+          # Returns {'entry': {...}, 'active': {...}} with one true/false per tier. 'entry' ignores the
+          # predictive holds, so a hold or the SOC guard can tell which tiers it is holding back.
+          tiers: >
+            {%- set ns = namespace(entry={}, active={}) -%}
+            {%- for i in [1, 2, 3] -%}
+              {%- set key = 'export_' ~ i -%}
+              {%- set allowed = is_state('input_boolean.amber_export_tier_' ~ i ~ '_enabled', 'on')
+                   and not curtailment_active and export_price is not none -%}
+              {%- set t_soc = states('input_number.amber_export_soc_' ~ i) | float(100) -%}
+              {%- set t_price = states('input_number.amber_export_price_' ~ i) | float(99) -%}
+              {%- set entry = allowed and soc >= t_soc and export_price >= t_price -%}
+              {%- set stay = allowed and soc > export_guard and soc >= t_soc - soc_hysteresis
+                   and export_price >= t_price - hysteresis -%}
+              {%- set ns.entry = dict(ns.entry, **{key: entry}) -%}
+              {%- set ns.active = dict(ns.active, **{key: not export_hold_active and (stay if was == key else entry)}) -%}
+            {%- endfor -%}
+            {%- for i in [1, 2] -%}
+              {%- set key = 'import_' ~ i -%}
+              {%- set allowed = is_state('input_boolean.amber_import_tier_' ~ i ~ '_enabled', 'on')
+                   and import_price is not none and 0 <= soc < 98 -%}
+              {%- set t_soc = states('input_number.amber_import_soc_' ~ i) | float(0) -%}
+              {%- set t_price = states('input_number.amber_import_price_' ~ i) | float(-99) -%}
+              {%- set entry = allowed and soc <= t_soc and import_price <= t_price -%}
+              {%- set stay = allowed and soc <= t_soc + soc_hysteresis and import_price <= t_price + hysteresis -%}
+              {%- set ns.entry = dict(ns.entry, **{key: entry}) -%}
+              {%- set ns.active = dict(ns.active, **{key: not import_hold_active and (stay if was == key else entry)}) -%}
+            {%- endfor -%}
+            {{ {'entry': ns.entry, 'active': ns.active} }}
+          export_tier_entry: "{{ tiers.entry.export_1 or tiers.entry.export_2 or tiers.entry.export_3 }}"
+          import_tier_entry: "{{ tiers.entry.import_1 or tiers.entry.import_2 }}"
 
-          t2_exp: >
-            {{ not curtailment_active and not pred_exp_active
-               and is_state('input_boolean.amber_export_tier_2_enabled', 'on')
-               and (
-                 (currently_exporting_t2
-                  and soc > export_guard
-                  and soc >= (states('input_number.amber_export_soc_2')|float(100) - soc_hysteresis)
-                  and export_price >= (states('input_number.amber_export_price_2')|float(99) - hysteresis))
-                 or
-                 (not currently_exporting_t2
-                  and soc >= states('input_number.amber_export_soc_2')|float(100)
-                  and export_price >= states('input_number.amber_export_price_2')|float(99))
-               ) }}
-
-          t3_exp: >
-            {{ not curtailment_active and not pred_exp_active
-               and is_state('input_boolean.amber_export_tier_3_enabled', 'on')
-               and (
-                 (currently_exporting_t3
-                  and soc > export_guard
-                  and soc >= (states('input_number.amber_export_soc_3')|float(100) - soc_hysteresis)
-                  and export_price >= (states('input_number.amber_export_price_3')|float(99) - hysteresis))
-                 or
-                 (not currently_exporting_t3
-                  and soc >= states('input_number.amber_export_soc_3')|float(100)
-                  and export_price >= states('input_number.amber_export_price_3')|float(99))
-               ) }}
-
-          t1_imp: >
-            {{ not pred_imp_active
-               and is_state('input_boolean.amber_import_tier_1_enabled', 'on')
-               and soc >= 0
-               and soc < 98
-               and (
-                 (currently_importing_t1
-                  and soc <= (states('input_number.amber_import_soc_1')|float(0) + soc_hysteresis)
-                  and import_price <= (states('input_number.amber_import_price_1')|float(-99) + hysteresis))
-                 or
-                 (not currently_importing_t1
-                  and soc <= states('input_number.amber_import_soc_1')|float(0)
-                  and import_price <= states('input_number.amber_import_price_1')|float(-99))
-               ) }}
-
-          t2_imp: >
-            {{ not pred_imp_active
-               and is_state('input_boolean.amber_import_tier_2_enabled', 'on')
-               and soc >= 0
-               and soc < 98
-               and (
-                 (currently_importing_t2
-                  and soc <= (states('input_number.amber_import_soc_2')|float(0) + soc_hysteresis)
-                  and import_price <= (states('input_number.amber_import_price_2')|float(-99) + hysteresis))
-                 or
-                 (not currently_importing_t2
-                  and soc <= states('input_number.amber_import_soc_2')|float(0)
-                  and import_price <= states('input_number.amber_import_price_2')|float(-99))
-               ) }}
-
-          # 6.5 Raw entry criteria (unbuffered by exit hysteresis; excludes predictive holds)
-          # Used for holding evaluation and emergency SOC guards to prevent state oscillation.
-          soak_exp_raw: >
-            {{ not curtailment_active
-               and is_state('input_boolean.amber_solar_soak_enabled', 'on')
-               and is_state('sensor.amber_negative_export_forecast_12h', 'on')
-               and is_state('input_boolean.amber_solar_soak_completed_today', 'off')
-               and export_price >= states('input_number.amber_soak_min_pre_export_price')|float(0.00)
-               and soc >= (soak_target_soc + soc_hysteresis)
-               and soc > soak_min_soc }}
-
-          t1_exp_raw: >
-            {{ not curtailment_active
-               and is_state('input_boolean.amber_export_tier_1_enabled', 'on')
-               and soc >= states('input_number.amber_export_soc_1')|float(100)
-               and export_price >= states('input_number.amber_export_price_1')|float(99) }}
-
-          t2_exp_raw: >
-            {{ not curtailment_active
-               and is_state('input_boolean.amber_export_tier_2_enabled', 'on')
-               and soc >= states('input_number.amber_export_soc_2')|float(100)
-               and export_price >= states('input_number.amber_export_price_2')|float(99) }}
-
-          t3_exp_raw: >
-            {{ not curtailment_active
-               and is_state('input_boolean.amber_export_tier_3_enabled', 'on')
-               and soc >= states('input_number.amber_export_soc_3')|float(100)
-               and export_price >= states('input_number.amber_export_price_3')|float(99) }}
-
-          t1_imp_raw: >
-            {{ is_state('input_boolean.amber_import_tier_1_enabled', 'on')
-               and soc >= 0 and soc < 98
-               and soc <= states('input_number.amber_import_soc_1')|float(0)
-               and import_price <= states('input_number.amber_import_price_1')|float(-99) }}
-
-          t2_imp_raw: >
-            {{ is_state('input_boolean.amber_import_tier_2_enabled', 'on')
-               and soc >= 0 and soc < 98
-               and soc <= states('input_number.amber_import_soc_2')|float(0)
-               and import_price <= states('input_number.amber_import_price_2')|float(-99) }}
-
-          # Entry-only criteria for the two hysteresis rules above; published for diagnostics only
-          # (shows when negative import or curtailment is held by its exit hysteresis).
-          neg_import_raw: >
-            {{ is_state('input_boolean.amber_negative_import_enabled', 'on')
-               and soc >= 0 and soc < 98
-               and import_price <= states('input_number.amber_negative_import_price_threshold')|float(0) }}
-
-          curtailment_raw: >
-            {{ is_state('input_boolean.amber_curtailment_enabled', 'on')
-               and is_state('sensor.alphaess_battery_full', ['true', 'True', 'on'])
-               and export_price <= states('input_number.amber_curtailment_price_threshold')|float(0.00) }}
-
-          # 7. Determine the single active action (in priority order).
+          # --- 8. DECISION: the first match wins ---
           # Export tiers need no extra SOC guard here: an active tier checks the guard itself, and a
           # fresh entry at or below the guard is caught by holding_soc_guard first.
           active_action: >
@@ -1429,53 +1698,35 @@ automation:
             {%- elif not enabled -%} disabled
             {%- elif neg_import_active -%} neg_import
             {%- elif curtailment_active -%} curtailed
-            {%- elif (soak_exp_raw or t1_exp_raw or t2_exp_raw or t3_exp_raw) and pred_exp_active -%} holding_spike
-            {%- elif soak_exp_active -%} solar_soak
-            {%- elif (t1_exp_raw or t2_exp_raw or t3_exp_raw) and soc <= export_guard -%} holding_soc_guard
-            {%- elif t1_exp -%} export_1
-            {%- elif t2_exp -%} export_2
-            {%- elif t3_exp -%} export_3
-            {%- elif (t1_imp_raw or t2_imp_raw) and pred_imp_active -%} holding_import
-            {%- elif t1_imp -%} import_1
-            {%- elif t2_imp -%} import_2
+            {%- elif export_hold_active and (soak_entry or export_tier_entry) -%} holding_spike
+            {%- elif soak_active -%} solar_soak
+            {%- elif export_tier_entry and soc <= export_guard -%} holding_soc_guard
+            {%- elif tiers.active.export_1 -%} export_1
+            {%- elif tiers.active.export_2 -%} export_2
+            {%- elif tiers.active.export_3 -%} export_3
+            {%- elif import_hold_active and import_tier_entry -%} holding_import
+            {%- elif tiers.active.import_1 -%} import_1
+            {%- elif tiers.active.import_2 -%} import_2
             {%- else -%} idle {%- endif -%}
+          new_status_text: "{{ status_texts[active_action] }}"
 
-          # 8. Human-readable status string — driven entirely from active_action.
-          # We use purely static strings here to prevent spamming notifications
-          # or Modbus writes when dynamic variables (like live price) fluctuate.
-          new_status_text: >
-            {%- if active_action == 'disabled' -%} 🔴 Automation Disabled
-            {%- elif active_action == 'inverter_offline' -%} ⚠️ Inverter Offline (Modbus Error)
-            {%- elif active_action == 'curtailed' -%} 🛑 Solar Curtailed
-            {%- elif active_action == 'neg_import' -%} 📥 Grid Drawing (Negative Import Price)
-            {%- elif active_action == 'holding_spike' -%} 🛑 Holding Exports (Spike Forecasted!)
-            {%- elif active_action == 'holding_import' -%} 🛑 Holding Imports (Drop Forecasted!)
-            {%- elif active_action == 'solar_soak' -%} ☀️ Solar Soak Pre-Export Active
-            {%- elif active_action == 'holding_soc_guard' -%} 🛑 Export Blocked (SOC Guard Active)
-            {%- elif active_action == 'export_1' -%} 📤 Exporting (Tier 1)
-            {%- elif active_action == 'export_2' -%} 📤 Exporting (Tier 2)
-            {%- elif active_action == 'export_3' -%} 📤 Exporting (Tier 3)
-            {%- elif active_action == 'import_1' -%} 📥 Importing (Tier 1)
-            {%- elif active_action == 'import_2' -%} 📥 Importing (Tier 2)
-            {%- else -%} 🟢 Idle (Normal Mode) {%- endif -%}
-
-          # 9. Inverter targets. Normal Mode (5) means "no forced dispatch".
-          target_mode: >
-            {%- if active_action == 'neg_import' -%} Maximise Consumption (7)
-            {%- elif active_action in ['export_1', 'export_2', 'export_3', 'solar_soak'] -%} Maximise Output (4)
-            {%- elif active_action in ['import_1', 'import_2'] -%} Optimise Consumption (6)
-            {%- else -%} Normal Mode (5) {%- endif -%}
+          # --- 9. INVERTER TARGETS ---
+          target_mode: "{{ dispatch_modes.get(active_action, 'Normal Mode (5)') }}"
           mode_ok: "{{ is_state('input_select.alphaess_helper_dispatch_mode', target_mode) }}"
-          # Block exports whenever feed-in is negative, not only while curtailed (the battery may still
-          # have room, so PV beyond its charge rate would otherwise export at a loss). Once blocked, the
-          # limit is held until feed-in reaches the price hysteresis, so the Modbus write does not flip
-          # every 5 minutes around 0c. Never applied while discharging (Mode 4).
+          # Block exports while feed-in is negative and the battery is nearly full, not only while
+          # curtailed (PV beyond its charge rate would otherwise export at a loss). Once blocked, the
+          # limit is held until feed-in reaches the price hysteresis or SOC falls by the SOC hysteresis,
+          # so the Modbus write does not flip every 5 minutes around 0c, and through a price outage.
+          # Never applied while discharging (Mode 4), after sunset or with the master switch off.
           neg_feed_in_block: >
-            {{ target_mode != 'Maximise Output (4)' and (
-                 export_price < 0
-                 or (states('input_number.alphaess_helper_max_feed_to_grid') | float(-1) == 0 and export_price < hysteresis)
-               ) }}
+            {% set blocked = states('input_number.alphaess_helper_max_feed_to_grid') | float(-1) == 0 %}
+            {% set min_soc = states('input_number.amber_negative_feed_in_min_soc') | float(0) %}
+            {{ enabled and target_mode != 'Maximise Output (4)' and daylight
+               and soc >= min_soc - (soc_hysteresis if blocked else 0)
+               and (blocked if export_price is none else
+                    export_price < 0 or (blocked and export_price < hysteresis)) }}
           target_feed_to_grid: "{{ 0 if active_action in ['curtailed', 'neg_import'] or neg_feed_in_block else 100 }}"
+          target_pv: "{{ 'off' if active_action == 'neg_import' else 'on' }}"
 
       # --- PUBLISH DECISION ---
       # Snapshot of this run's inputs and rule results, captured by sensor.amber_engine_decision so
@@ -1486,174 +1737,155 @@ automation:
           action: "{{ active_action }}"
           status_text: "{{ new_status_text }}"
           trigger: "{{ trigger.description | default('manual run') }}"
-          # Rules that were active before this run, i.e. evaluated against their exit thresholds
-          was: >
-            {{ {'neg_import': currently_neg_import, 'curtailed': currently_curtailed,
-                'solar_soak': currently_soaking, 'export_1': currently_exporting_t1,
-                'export_2': currently_exporting_t2, 'export_3': currently_exporting_t3,
-                'import_1': currently_importing_t1, 'import_2': currently_importing_t2}.items()
-               | selectattr(1) | map(attribute=0) | list }}
+          was: "{{ was }}"
           inverter_online: "{{ inverter_online }}"
           enabled: "{{ enabled }}"
           soc: "{{ soc }}"
-          import_price: "{{ import_price | round(2) }}"
-          export_price: "{{ export_price | round(2) }}"
+          import_price: "{{ import_price }}"
+          export_price: "{{ export_price }}"
+          max_export_forecast: "{{ max_export_forecast }}"
+          min_import_forecast: "{{ min_import_forecast }}"
           hysteresis: "{{ hysteresis }}"
           soc_hysteresis: "{{ soc_hysteresis }}"
           export_guard: "{{ export_guard }}"
+          battery_full: "{{ battery_full }}"
+          daylight: "{{ daylight }}"
           soak_target_soc: "{{ soak_target_soc }}"
           soak_min_soc: "{{ soak_min_soc }}"
-          battery_full: "{{ is_state('sensor.alphaess_battery_full', ['true', 'True', 'on']) }}"
-          soak_window: "{{ is_state('sensor.amber_negative_export_forecast_12h', 'on') }}"
-          soak_clearing_price: "{{ state_attr('sensor.amber_negative_export_forecast_12h', 'clearing_price') }}"
+          soak_window: "{{ soak_window }}"
+          soak_done: "{{ soak_done }}"
+          # Only meaningful while there is surplus to sell
+          soak_clearing_price: >
+            {{ state_attr('sensor.amber_negative_export_forecast_12h', 'clearing_price')
+               if state_attr('sensor.amber_negative_export_forecast_12h', 'eligible') else none }}
+          export_hold: "{{ export_hold_active }}"
+          import_hold: "{{ import_hold_active }}"
+          # Rule results by action key: 'active' as decided above, 'entry' on entry thresholds alone
+          active: >
+            {{ dict(tiers.active, neg_import=neg_import_active, curtailed=curtailment_active, solar_soak=soak_active) }}
+          entry: >
+            {{ dict(tiers.entry, neg_import=neg_import_entry, curtailed=curtailment_entry, solar_soak=soak_entry) }}
           neg_feed_in_block: "{{ neg_feed_in_block }}"
-          soak_done: "{{ is_state('input_boolean.amber_solar_soak_completed_today', 'on') }}"
-          max_export_forecast: "{{ states('sensor.amber_max_export_forecast_12h') | float(0) }}"
-          min_import_forecast: "{{ states('sensor.amber_min_import_forecast_12h') | float(0) }}"
-          pred_exp_active: "{{ pred_exp_active }}"
-          pred_imp_active: "{{ pred_imp_active }}"
-          neg_import: "{{ neg_import_active }}"
-          neg_import_raw: "{{ neg_import_raw }}"
-          curtailed: "{{ curtailment_active }}"
-          curtailed_raw: "{{ curtailment_raw }}"
-          solar_soak: "{{ soak_exp_active }}"
-          solar_soak_raw: "{{ soak_exp_raw }}"
-          export_1: "{{ t1_exp }}"
-          export_1_raw: "{{ t1_exp_raw }}"
-          export_2: "{{ t2_exp }}"
-          export_2_raw: "{{ t2_exp_raw }}"
-          export_3: "{{ t3_exp }}"
-          export_3_raw: "{{ t3_exp_raw }}"
-          import_1: "{{ t1_imp }}"
-          import_1_raw: "{{ t1_imp_raw }}"
-          import_2: "{{ t2_imp }}"
-          import_2_raw: "{{ t2_imp_raw }}"
           target_mode: "{{ target_mode }}"
           target_dispatch: "{{ 'off' if target_mode == 'Normal Mode (5)' else 'on' }}"
-          target_pv: "{{ 'off' if active_action == 'neg_import' else 'on' }}"
+          target_pv: "{{ target_pv }}"
           target_feed_to_grid: "{{ target_feed_to_grid }}"
 
       # Early exit when already disabled: prevents the automation from interfering with manual
       # dispatch modes while the master switch is off. On the FIRST trigger after disabling,
-      # current_status still holds the previous state so the one-time inverter reset fires.
+      # 'was' still holds the previous action so the one-time inverter reset fires.
       - condition: template
-        value_template: "{{ enabled or 'Automation Disabled' not in current_status }}"
+        value_template: "{{ enabled or was != 'disabled' }}"
 
       # --- UPDATE STATE MACHINE ---
       # Written before any hardware step so the dispatch_off trigger condition sees the new state.
-      - if:
-          - condition: template
-            value_template: "{{ current_status != new_status_text }}"
+      - if: "{{ current_status != new_status_text }}"
         then:
-          - service: input_text.set_value
+          - action: input_text.set_value
             target:
               entity_id: input_text.amber_active_tier_status
             data:
               value: "{{ new_status_text }}"
 
       # --- INVERTER COMMANDS ---
-      # Every write is skipped while the inverter is offline and when the helper already holds the
-      # target value, so steady states produce no Modbus traffic.
-      - if:
-          - condition: template
-            value_template: "{{ inverter_online }}"
+      # Changing an AlphaESS helper is what sends a Modbus write. Every step is skipped while the
+      # inverter is offline and when the helper already holds the target value, so steady states
+      # produce no Modbus traffic.
+      - if: "{{ inverter_online }}"
         then:
-          # PV off only while drawing from the grid at a negative import price
-          - if:
-              - condition: template
-                value_template: "{{ is_state('input_boolean.alphaess_helper_dispatch_pv_switch', 'on') == (active_action == 'neg_import') }}"
+          # RETURN TO NORMAL (idle / disabled / holds / curtailed). Switching the dispatch off makes
+          # AlphaESS write one reset block, so the reset button (the same write again) is only
+          # pressed when the dispatch ended some other way and the inverter may not know. The mode
+          # helper is changed after the dispatch is off, which writes nothing. This runs before the
+          # PV switch step because the PV switch only writes while a dispatch is on.
+          - if: >
+              {{ target_mode == 'Normal Mode (5)'
+                 and (is_state('input_boolean.alphaess_helper_dispatch', 'on') or not mode_ok) }}
             then:
-              - service: "input_boolean.turn_{{ 'off' if active_action == 'neg_import' else 'on' }}"
+              - if:
+                  - condition: state
+                    entity_id: input_boolean.alphaess_helper_dispatch
+                    state: "on"
+                then:
+                  - action: input_boolean.turn_off
+                    target:
+                      entity_id: input_boolean.alphaess_helper_dispatch
+                else:
+                  - action: input_button.press
+                    target:
+                      entity_id: input_button.alphaess_helper_dispatch_reset_full
+              - action: input_select.select_option
+                target:
+                  entity_id: input_select.alphaess_helper_dispatch_mode
+                data:
+                  option: "Normal Mode (5)"
+
+          # PV SWITCH: off only while drawing from the grid at a negative import price
+          - if: "{{ not is_state('input_boolean.alphaess_helper_dispatch_pv_switch', target_pv) }}"
+            then:
+              - action: "input_boolean.turn_{{ target_pv }}"
                 target:
                   entity_id: input_boolean.alphaess_helper_dispatch_pv_switch
 
-          # Grid export limit: 0 while curtailed, otherwise 100
-          - if:
-              - condition: template
-                value_template: "{{ states('input_number.alphaess_helper_max_feed_to_grid') | float(-1) != target_feed_to_grid }}"
+          # GRID EXPORT LIMIT: 0 while exports are blocked, otherwise 100
+          - if: "{{ states('input_number.alphaess_helper_max_feed_to_grid') | float(-1) != target_feed_to_grid }}"
             then:
-              - service: input_number.set_value
+              - action: input_number.set_value
                 target:
                   entity_id: input_number.alphaess_helper_max_feed_to_grid
                 data:
                   value: "{{ target_feed_to_grid }}"
 
-          - choose:
-              # --- FORCED DISPATCH (neg import Mode 7 / export & solar soak Mode 4 / import Mode 6) ---
-              # Runs for up to 60 minutes per dispatch.
-              - conditions:
-                  - condition: template
-                    value_template: "{{ target_mode != 'Normal Mode (5)' }}"
-                sequence:
-                  # With dispatch on, the integration re-dispatches itself on a mode change;
-                  # with dispatch off, the mode change is free and applied by the turn_on below.
-                  - if:
-                      - condition: template
-                        value_template: "{{ not mode_ok }}"
-                    then:
-                      - service: input_select.select_option
-                        target:
-                          entity_id: input_select.alphaess_helper_dispatch_mode
-                        data:
-                          option: "{{ target_mode }}"
-                  - choose:
-                      - conditions:
-                          - condition: state
-                            entity_id: input_boolean.alphaess_helper_dispatch
-                            state: "off"
-                        sequence:
-                          - service: input_boolean.turn_on
-                            target:
-                              entity_id: input_boolean.alphaess_helper_dispatch
-                      # Keep-alive: toggling the duration (59/60) rewrites only the duration register.
-                      # Due after 50 min; the <5-min-remaining trigger guarantees it runs by 55 min.
-                      - conditions:
-                          - condition: template
-                            value_template: "{{ mode_ok and (as_timestamp(now()) - (last_dispatch_refresh | float(0))) > 3000 }}"
-                        sequence:
-                          - service: input_number.set_value
-                            target:
-                              entity_id: input_number.alphaess_helper_dispatch_duration
-                            data:
-                              value: "{{ 59 if states('input_number.alphaess_helper_dispatch_duration') | float(0) == 60 else 60 }}"
-
-            # --- RETURN TO NORMAL (idle / disabled / holds / curtailed) ---
-            # Resets only when a dispatch is still active or the mode helper is not yet back on
-            # Normal Mode (5). The mode helper is set after the dispatch is off, which writes
-            # nothing to the inverter but stops repeat resets on every later run.
-            default:
-              - if:
-                  - condition: template
-                    value_template: >
-                      {{ is_state('input_boolean.alphaess_helper_dispatch', 'on')
-                         or not mode_ok }}
+          # FORCED DISPATCH (neg import Mode 7 / export & solar soak Mode 4 / import Mode 6).
+          # Runs for up to 60 minutes per dispatch.
+          - if: "{{ target_mode != 'Normal Mode (5)' }}"
+            then:
+              # With dispatch on, the integration re-dispatches itself on a mode change;
+              # with dispatch off, the mode change is free and applied by the turn_on below.
+              - if: "{{ not mode_ok }}"
                 then:
-                  - service: input_boolean.turn_off
-                    target:
-                      entity_id: input_boolean.alphaess_helper_dispatch
-                  - service: input_button.press
-                    target:
-                      entity_id: input_button.alphaess_helper_dispatch_reset_full
-                  - service: input_select.select_option
+                  - action: input_select.select_option
                     target:
                       entity_id: input_select.alphaess_helper_dispatch_mode
                     data:
-                      option: "Normal Mode (5)"
+                      option: "{{ target_mode }}"
+              - choose:
+                  - conditions:
+                      - condition: state
+                        entity_id: input_boolean.alphaess_helper_dispatch
+                        state: "off"
+                    sequence:
+                      - action: input_boolean.turn_on
+                        target:
+                          entity_id: input_boolean.alphaess_helper_dispatch
+                  # Keep-alive: toggling the duration (59/60) rewrites only the duration register.
+                  # Due 50 min after the last dispatch write (any of the three helpers changing);
+                  # the <5-min-remaining trigger guarantees it runs by 55 min.
+                  - conditions:
+                      - condition: template
+                        value_template: >
+                          {% set last_write = [
+                               states.input_boolean.alphaess_helper_dispatch.last_changed | as_timestamp(0),
+                               states.input_number.alphaess_helper_dispatch_duration.last_changed | as_timestamp(0),
+                               states.input_select.alphaess_helper_dispatch_mode.last_changed | as_timestamp(0)] | max %}
+                          {{ mode_ok and as_timestamp(now()) - last_write > 3000 }}
+                    sequence:
+                      - action: input_number.set_value
+                        target:
+                          entity_id: input_number.alphaess_helper_dispatch_duration
+                        data:
+                          value: "{{ 59 if states('input_number.alphaess_helper_dispatch_duration') | float(0) == 60 else 60 }}"
 
       # --- SOLAR SOAK COMPLETION LATCH ---
-      # Decoupled from the dispatch choose: ensures completion is latched even if solar_soak
+      # Decoupled from the dispatch steps: ensures completion is latched even if solar_soak
       # transitions directly into curtailment, export_1–3, or neg_import.
-      - if:
-          - condition: template
-            value_template: >
-              {{ active_action != 'solar_soak' and
-                 inverter_online and
-                 is_state('input_boolean.amber_solar_soak_enabled', 'on') and
-                 is_state('input_boolean.amber_solar_soak_completed_today', 'off') and
-                 ('Solar Soak' in current_status or is_state('sensor.amber_negative_export_forecast_12h', 'on')) and
-                 (soc <= soak_target_soc or soc <= soak_min_soc) }}
+      - if: >
+          {{ active_action != 'solar_soak' and inverter_online and not soak_done
+             and is_state('input_boolean.amber_solar_soak_enabled', 'on')
+             and (was == 'solar_soak' or soak_window)
+             and (soc <= soak_target_soc or soc <= soak_min_soc) }}
         then:
-          - service: input_boolean.turn_on
+          - action: input_boolean.turn_on
             target:
               entity_id: input_boolean.amber_solar_soak_completed_today
 
@@ -1662,25 +1894,19 @@ automation:
       # inverter is doing (mode, PV switch or curtailment feed limit), e.g. not Tier 1 → Solar Soak
       # (both Mode 4) or Idle → a predictive hold (both Normal). Inverter offline/reconnect and the
       # master switch always notify. The status helper above is still updated on every transition.
-      - if:
-          - condition: template
-            value_template: >
-              {%- set s = current_status -%}
-              {%- set prev = [4 if s is search('Exporting|Solar Soak') else 6 if 'Importing' in s else 7 if 'Grid Drawing' in s else 5,
-                              'Grid Drawing' in s, s is search('Solar Curtailed|Grid Drawing')] -%}
-              {%- set new = [4 if target_mode == 'Maximise Output (4)' else 6 if target_mode == 'Optimise Consumption (6)'
-                               else 7 if target_mode == 'Maximise Consumption (7)' else 5,
-                             active_action == 'neg_import', active_action in ['curtailed', 'neg_import']] -%}
-              {{ current_status != new_status_text and (
-                   prev != new
-                   or active_action in ['inverter_offline', 'disabled']
-                   or s is search('Inverter Offline|Automation Disabled')) }}
+      - if: >
+          {{ current_status != new_status_text and (
+               dispatch_modes.get(was, 'Normal Mode (5)') != target_mode
+               or [was, active_action] | select('in', ['curtailed', 'inverter_offline', 'disabled']) | list | count > 0) }}
         then:
-          - service: notify.mobile_app_phone   # ← update to your device
+          - variables:
+              feed_in_text: "{{ '%.1fc/kWh' | format(export_price) if export_price is not none else 'unavailable' }}"
+              import_text: "{{ '%.1fc/kWh' | format(import_price) if import_price is not none else 'unavailable' }}"
+          - action: notify.mobile_app_phone   # ← update to your device
             data:
               title: >
                 {% if active_action == 'inverter_offline' %}⚠️ AlphaESS Inverter Offline
-                {% elif 'Inverter Offline' in current_status %}🔄 AlphaESS Inverter Reconnected
+                {% elif was == 'inverter_offline' %}🔄 AlphaESS Inverter Reconnected
                 {% elif active_action == 'solar_soak' %}☀️ Solar Soak Pre-Export Active
                 {% elif active_action == 'curtailed' %}🛑 Solar Export Curtailed
                 {% elif active_action == 'neg_import' %}📥 Grid Drawing Active
@@ -1694,22 +1920,22 @@ automation:
               message: >
                 {% if active_action == 'inverter_offline' %}
                   Communication with AlphaESS inverter lost via Modbus. Automated battery control and solar curtailment are paused to prevent erroneous actions.
-                {% elif 'Inverter Offline' in current_status %}
+                {% elif was == 'inverter_offline' %}
                   AlphaESS inverter connection restored. Resuming automated energy management (Status: {{ new_status_text }}).
                 {% elif active_action == 'solar_soak' %}
-                  Pre-exporting battery from {{ soc | int(0) }}% down to {{ soak_target_soc | int(20) }}% Target SoC to absorb upcoming midday solar. Feed-in: {{ export_price | round(1) }}c/kWh.
+                  Pre-exporting battery from {{ soc | int(0) }}% down to {{ soak_target_soc | int(20) }}% Target SoC to absorb upcoming midday solar. Feed-in: {{ feed_in_text }}.
                 {% elif active_action == 'neg_import' %}
-                  Import price is negative ({{ import_price | round(1) }}c/kWh). PV is disabled and system is set to Maximise Consumption.
+                  Import price is negative ({{ import_text }}). PV is disabled and system is set to Maximise Consumption.
                 {% elif active_action == 'idle' %}
-                  Prices have normalised. Returning to standard self-consumption.
+                  {{ 'The sun has set, so there is no solar to curtail' if was == 'curtailed' and not daylight else 'Amber prices are unavailable' if import_price is none or export_price is none else 'Prices have normalised' }}. Returning to standard self-consumption.
                 {% elif active_action == 'curtailed' %}
-                  Feed-in price is {{ export_price | round(1) }}c/kWh. Halting exports to protect against negative tariffs.
+                  Feed-in price is {{ feed_in_text }}. Halting exports to protect against negative tariffs.
                 {% elif active_action == 'disabled' %}
                   The master switch has been turned off. Returning to manual control.
                 {% elif active_action.startswith('export') %}
-                  {{ new_status_text }} - Feed-in is {{ export_price | round(1) }}c/kWh (SOC: {{ soc }}%).
+                  {{ new_status_text }} - Feed-in is {{ feed_in_text }} (SOC: {{ soc }}%).
                 {% elif active_action.startswith('import') %}
-                  {{ new_status_text }} - Import is {{ import_price | round(1) }}c/kWh (SOC: {{ soc }}%).
+                  {{ new_status_text }} - Import is {{ import_text }} (SOC: {{ soc }}%).
                 {% else %}
-                  {{ new_status_text }} (Feed-in: {{ export_price | round(1) }}c/kWh, Import: {{ import_price | round(1) }}c/kWh, SOC: {{ soc }}%).
+                  {{ new_status_text }} (Feed-in: {{ feed_in_text }}, Import: {{ import_text }}, SOC: {{ soc }}%).
                 {% endif %}

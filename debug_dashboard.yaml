@@ -36,23 +36,21 @@ views:
               {%- if not rules -%}
               <ha-alert alert-type="info">No engine run recorded yet. Press <b>Re-evaluate Logic Now</b> to publish the first decision.</ha-alert>
               {%- else -%}
-              {%- set icons = {'active': '🟢', 'active_hysteresis': '🟡', 'outranked': '🔵', 'held': '🟠', 'not_met': '⚪',
-                               'disabled': '⚫', 'armed': '🟣', 'holding': '🛑', 'pass': '✅'} -%}
               {%- set inp = state_attr(s, 'inputs') or {} -%}
               {%- set tgt = state_attr(s, 'targets') or {} -%}
               {%- set ev = as_datetime(state_attr(s, 'evaluated_at')) -%}
               {%- set age = (now() - ev).total_seconds() | int(0) if ev else 0 -%}
-              {%- set win = rules | selectattr('state', 'in', ['active', 'active_hysteresis', 'holding']) | list -%}
-              {%- set win = win | last if win else none -%}
+              {%- set win = rules | selectattr('state', 'in', ['active', 'active_hysteresis', 'holding']) | first | default(none) -%}
+              {%- macro cents(v) -%}{{ v ~ 'c' if v is not none else 'unavailable' }}{%- endmacro -%}
               ## {{ state_attr(s, 'status_text') }}
 
               {% if win -%}
-              {{ icons[win.state] }} **{{ win.name }}:** {{ win.summary }}
+              {{ win.icon }} **{{ win.name }}:** {{ win.summary | replace('Chosen: ', '') }}
               {%- else -%}
               ⚪ **Idle:** no rule met its conditions, so the inverter stays in Normal Mode (5).
               {%- endif %}
 
-              <small>Evaluated {{ ev | as_local | as_timestamp | timestamp_custom('%H:%M:%S') if ev else '?' }} ({{ (age // 60) ~ ' min ' if age >= 60 else '' }}{{ age % 60 }} s ago) · trigger: <i>{{ state_attr(s, 'triggered_by') }}</i> · SOC {{ inp.soc }}% · import {{ inp.import_price }}c · feed-in {{ inp.export_price }}c</small>
+              <small>Evaluated {{ ev | as_local | as_timestamp | timestamp_custom('%H:%M:%S') if ev else '?' }} ({{ (age // 60) ~ ' min ' if age >= 60 else '' }}{{ age % 60 }} s ago) · trigger: <i>{{ state_attr(s, 'triggered_by') }}</i> · SOC {{ inp.soc ~ '%' if inp.inverter_online else 'unavailable' }} · import {{ cents(inp.import_price) }} · feed-in {{ cents(inp.export_price) }}</small>
 
               {# Health checks -#}
               {%- set ns = namespace(alerts=[]) -%}
@@ -82,13 +80,15 @@ views:
               <small>Inverter helpers are not compared while {{ 'the inverter is offline' if states(s) == 'inverter_offline' else 'the master switch is off (manual control)' }}.</small>
               {%- else -%}
               {%- set feed = states('input_number.alphaess_helper_max_feed_to_grid') | float(-1) -%}
+              {%- set register = {'0': 'off', '1': 'on'}.get(states('sensor.alphaess_dispatch_start'), 'unavailable') -%}
               {%- set hw = [
                    ('Dispatch mode', tgt.mode, states('input_select.alphaess_helper_dispatch_mode')),
                    ('Force dispatch', tgt.dispatch, states('input_boolean.alphaess_helper_dispatch')),
+                   ('Force dispatch, read back from the inverter', tgt.dispatch, register),
                    ('PV switch', tgt.pv, states('input_boolean.alphaess_helper_dispatch_pv_switch')),
-                   ('Max feed-to-grid', tgt.feed_to_grid | string, feed | int | string if feed >= 0 else 'unavailable')] %}
+                   ('Max feed-to-grid', tgt.feed_to_grid ~ '%', feed | int ~ '%' if feed >= 0 else 'unavailable')] %}
 
-              | Inverter helper | Engine wants | Actual | |
+              | Inverter setting | Engine wants | Actual | |
               |---|---|---|:-:|
               {% for label, want, have in hw -%}
               | {{ label }} | {{ want }} | {{ have }} | {{ '✅' if want == have else '❌' }} |
@@ -102,8 +102,6 @@ views:
               columns: full
             content: |
               {%- set rules = state_attr('sensor.amber_engine_decision', 'rules') or [] -%}
-              {%- set icons = {'active': '🟢', 'active_hysteresis': '🟡', 'outranked': '🔵', 'held': '🟠', 'not_met': '⚪',
-                               'disabled': '⚫', 'armed': '🟣', 'holding': '🛑', 'pass': '✅'} -%}
               {%- set labels = {'active': 'Chosen', 'active_hysteresis': 'Chosen (hysteresis)', 'outranked': 'Met, outranked',
                                 'held': 'Blocked', 'not_met': 'Not met', 'disabled': 'Off', 'armed': 'Armed',
                                 'holding': 'Chosen (stops here)', 'pass': 'Pass'} -%}
@@ -115,7 +113,7 @@ views:
               |:-:|:-:|---|---|---|
               {% for r in rules -%}
               {% set nm = r.name | replace(' ', '&nbsp;') -%}
-              | {{ icons[r.state] }} | {{ r.n }} | {{ '**' ~ nm ~ '**' if r.state in ['active', 'active_hysteresis', 'holding'] else nm }} | {{ labels[r.state] | replace(' ', '&nbsp;') }}{{ ' ⚠️' if not r.sync else '' }} | {{ r.summary }} |
+              | {{ r.icon }} | {{ r.n }} | {{ '**' ~ nm ~ '**' if r.state in ['active', 'active_hysteresis', 'holding'] else nm }} | {{ labels[r.state] | replace(' ', '&nbsp;') }}{{ ' ⚠️' if not r.sync else '' }} | {{ r.summary }} |
               {% endfor %}
 
               <small>🟢 chosen · 🟡 chosen, held only by exit hysteresis · 🔵 met but a higher rule won · 🟠 entry met but blocked by a hold or guard · ⚪ conditions not met · ⚫ switched off · 🟣 hold armed, nothing to hold · 🛑 gate or hold chosen · ✅ gate passed</small>
@@ -126,13 +124,11 @@ views:
               columns: full
             content: |
               {%- set rules = state_attr('sensor.amber_engine_decision', 'rules') or [] -%}
-              {%- set icons = {'active': '🟢', 'active_hysteresis': '🟡', 'outranked': '🔵', 'held': '🟠', 'not_met': '⚪',
-                               'disabled': '⚫', 'armed': '🟣', 'holding': '🛑', 'pass': '✅'} -%}
               ### 🔍 Why each rule was or wasn't met
 
               Expand a rule to see every condition the engine checked. A rule that was already active is judged against its **exit** thresholds (entry minus the hysteresis buffer); otherwise its **entry** thresholds apply. ✅ passed · ❌ failed · ➖ not checked in this mode.
               {% for r in rules if r.checks %}
-              <details><summary>{{ icons[r.state] }} <b>{{ r.n }}. {{ r.name }}</b> · {{ r.summary }}</summary>
+              <details><summary>{{ r.icon }} <b>{{ r.n }}. {{ r.name }}</b> · {{ r.summary }}</summary>
 
               <i>Judged on {{ r.mode }} thresholds{{ ' (rule was active before this run)' if r.mode == 'exit' else '' }}.</i>{{ ' ⚠️ <b>Explanation disagrees with the engine.</b>' if not r.sync else '' }}
 
@@ -189,6 +185,8 @@ views:
                 name: Dispatch Mode
               - entity: input_boolean.alphaess_helper_dispatch
                 name: Force Dispatch Active
+              - entity: sensor.alphaess_dispatch_start
+                name: Dispatch Register (1 = inverter is dispatching)
               - entity: input_number.alphaess_helper_dispatch_duration
                 name: Dispatch Duration (min)
               - entity: timer.alphaess_helper_dispatch_timer
@@ -196,7 +194,7 @@ views:
               - entity: input_boolean.alphaess_helper_dispatch_pv_switch
                 name: PV Switch (off during negative import)
               - entity: input_number.alphaess_helper_max_feed_to_grid
-                name: Max Feed-to-Grid (0 while curtailed, grid drawing or feed-in negative)
+                name: Max Feed-to-Grid (0 = exports blocked)
               - type: section
                 label: Automations (last triggered)
               - entity: automation.amber_energy_dispatch_optimization_tiered
@@ -204,6 +202,9 @@ views:
                 secondary_info: last-triggered
               - entity: automation.amber_solar_soak_daily_cycle_manager
                 name: Solar Soak Daily Cycle Manager
+                secondary_info: last-triggered
+              - entity: automation.amber_dispatch_reset_check
+                name: Dispatch Reset Check
                 secondary_info: last-triggered
               - entity: automation.amber_house_load_tariff_switch
                 name: House Load Tariff Switch
@@ -219,6 +220,18 @@ views:
                 name: Export SOC guard (%)
               - entity: input_number.amber_soak_min_dwell
                 name: Solar soak min dwell (min)
+              - entity: input_number.amber_negative_feed_in_min_soc
+                name: Block negative feed-in from SOC (%)
+              - type: section
+                label: Heat-aware soak target
+              - entity: input_boolean.amber_soak_heat_aware_enabled
+                name: Use heat-aware target
+              - entity: input_number.amber_soak_heat_load_rate
+                name: Extra load per degree (kWh/°C)
+              - entity: input_number.amber_soak_heat_threshold
+                name: Extra load starts above (°C)
+              - entity: input_number.amber_soak_solar_cap
+                name: Daily solar cap (kWh)
 
       # --- SOLAR SOAK INSPECTOR ---
       - type: grid
@@ -238,13 +251,14 @@ views:
                 {%- set h = (([solcast * weight - load, 0] | max) / cap * 100.0) if cap > 0 else 0 -%}
                 {{- ([[mx - h, mn] | max, mx] | min) | round(0) | int -}}
               {%- endmacro -%}
-              #### Target SOC: {{ final | int }}%
+              {%- set heat_used = state_attr(t, 'method') == 'heat_aware' %}
+              #### Target SOC: {{ final | int }}% ({{ 'heat-aware' if heat_used else 'standard' }})
               {% if at is none -%}
               <ha-alert alert-type="info">The calculation breakdown appears after the next recalculation (00:01, 06:00, 16:05, or when a soak setting changes).</ha-alert>
               {%- else -%}
-              <small>Frozen at {{ as_datetime(at) | as_local | as_timestamp | timestamp_custom('%a %H:%M') }}. These are the values the engine is using.</small>
+              <small>Frozen at {{ as_datetime(at) | as_local | as_timestamp | timestamp_custom('%a %H:%M') }}.{{ '' if heat_used else ' These are the values the engine is using.' }}</small>
 
-              | Step | Value |
+              | Standard formula | Value |
               |---|---|
               | Solcast P10 yield | {{ state_attr(t, 'solcast_kwh') }} kWh |
               | × forecast weight | {{ state_attr(t, 'weight') }} → {{ (state_attr(t, 'solcast_kwh') | float(0) * state_attr(t, 'weight') | float(1)) | round(2) }} kWh |
@@ -252,15 +266,43 @@ views:
               | = solar to battery | {{ state_attr(t, 'expected_solar_to_batt_kwh') }} kWh |
               | ÷ capacity | {{ state_attr(t, 'battery_capacity_kwh') }} kWh → **{{ hr }}% headroom** |
               | Max target − headroom | {{ max_t | int }}% − {{ hr }}% = {{ (max_t - hr) | round(1) }}% |
-              | Clamped to {{ min_t | int }}–{{ max_t | int }}% | **{{ final | int }}%** |
+              | Clamped to {{ min_t | int }}–{{ max_t | int }}% | **{{ ([[max_t - hr, min_t] | max, max_t] | min) | round(0) | int }}%** |
 
               {%- set live = target(states('sensor.amber_solcast_10_forecast') | float(0), states('input_number.amber_soak_forecast_weight') | float(1),
                                     states('sensor.amber_average_daytime_house_load') | float(0), states('input_number.amber_battery_capacity') | float(10),
                                     states('input_number.amber_soak_max_target_soc') | float(95), states('input_number.amber_soak_min_soc') | float(20)) | int -%}
-              {%- if live != final | int %}
+              {%- if live != final | int and not heat_used %}
 
               <ha-alert alert-type="info">With today's live forecast and load the target would be <b>{{ live }}%</b>. The engine keeps using {{ final | int }}% until the next scheduled recalculation.</ha-alert>
               {%- endif -%}
+              {%- endif %}
+
+              #### Heat-aware target
+              {%- set h = 'sensor.amber_heat_aware_soak_target_soc' %}
+              {% if has_value(h) %}
+              <small>For {{ state_attr(h, 'forecast_for') }}, from {{ state_attr(h, 'history_days') }} days of load history. {{ 'The engine is using this target.' if heat_used else 'Comparison only: the engine is using the standard target.' }}</small>
+
+              | Heat-aware formula | Value |
+              |---|---|
+              | Solcast main forecast | {{ state_attr(h, 'solcast_kwh') }} kWh |
+              | Solar after the cap | {{ state_attr(h, 'solar_kwh') }} kWh |
+              | − normal day load | {{ state_attr(h, 'normal_day_load_kwh') }} kWh |
+              | − heat load (forecast max {{ state_attr(h, 'forecast_max') }}°C) | {{ state_attr(h, 'heat_load_kwh') }} kWh |
+              | − overnight load ({{ (state_attr(h, 'night_share') | float(0) * 100) | round(0) | int }}% of the night left) | {{ state_attr(h, 'overnight_load_kwh') }} kWh |
+              | = solar to battery | {{ state_attr(h, 'solar_to_batt_kwh') }} kWh |
+              | Before the floor and max | {{ state_attr(h, 'unclamped_target') }}% |
+              | Target | **{{ states(h) | int(0) }}%** |
+              {% else %}
+              <small>Unavailable: {{ state_attr(t, 'heat_aware_status') or 'waiting for the first calculation' }}. The engine uses the standard target.</small>
+              {% endif %}
+              {%- set hist = state_attr('sensor.amber_soak_load_history', 'days') or [] %}
+              {%- if hist %}
+
+              | Day | Forecast max | Day load | Night before |
+              |---|---|---|---|
+              {%- for d in hist | reverse %}
+              | {{ d.date }} | {{ d.tmax }}°C | {{ d.day }} kWh | {{ d.night ~ ' kWh' if d.night is not none else '—' }} |
+              {%- endfor %}
               {%- endif %}
 
               #### Pre-discharge status
@@ -279,21 +321,28 @@ views:
               #### Interval selection
               {%- set w = 'sensor.amber_negative_export_forecast_12h' -%}
               {%- set hyst = states('input_number.amber_price_hysteresis') | float(0) -%}
-              {%- set clr = state_attr(w, 'clearing_price') | float(0) %}
+              {%- set min_p = states('input_number.amber_soak_min_pre_export_price') | int(0) -%}
+              {%- set clr = state_attr(w, 'clearing_price') | float(0) -%}
+              {%- set cutoff = as_datetime(state_attr(w, 'cutoff')) if state_attr(w, 'cutoff') else none %}
 
+              {% if not has_value(w) -%}
+              <small>Unavailable: waiting for battery SOC and the Amber feed-in forecast.</small>
+              {%- elif not state_attr(w, 'eligible') -%}
+              <small>Nothing to sell: {% if is_state('input_boolean.amber_solar_soak_completed_today', 'on') %}the soak is done for today{% elif soc < final + states('input_number.amber_soc_hysteresis') | float(5) %}SOC {{ soc }}% is not far enough above the {{ final | int }}% target{% else %}the target leaves no surplus, or no interval pays {{ min_p }}c{% endif %}. {{ state_attr(w, 'qualifying_min') }} min pay {{ min_p }}c or more before the {{ cutoff | as_local | as_timestamp | timestamp_custom('%a %H:%M') if cutoff else '' }} cutoff.</small>
+              {%- else -%}
               <small>Sells in the best-paying intervals before the cutoff. Enters when live feed-in reaches the clearing price, stays on until it drops below clearing − hysteresis, and holds each state for the minimum dwell.</small>
 
               | Step | Value |
               |---|---|
-              | Eligible (surplus, not done) | {{ 'yes' if state_attr(w, 'eligible') else 'no' }} |
               | Discharge time needed (incl. 15 min buffer) | {{ state_attr(w, 'needed_min') }} min |
-              | Time at or above {{ states('input_number.amber_soak_min_pre_export_price') | int }}c before cutoff | {{ state_attr(w, 'qualifying_min') }} min |
-              | Cutoff | {{ as_datetime(state_attr(w, 'cutoff')) | as_local | as_timestamp | timestamp_custom('%a %H:%M') if state_attr(w, 'cutoff') else '—' }} |
+              | Time at or above {{ min_p }}c before cutoff | {{ state_attr(w, 'qualifying_min') }} min |
+              | Cutoff | {{ cutoff | as_local | as_timestamp | timestamp_custom('%a %H:%M') if cutoff else '—' }} |
               | Intervals selected | {{ state_attr(w, 'selected_intervals') }} |
               | Time pressure (sell every qualifying interval) | {{ 'yes' if state_attr(w, 'time_pressure') else 'no' }} |
               | Clearing price · enter at / stay above | **{{ clr | round(1) }}c** / {{ (clr - hyst) | round(1) }}c |
               | Live feed-in | {{ state_attr(w, 'live_price') }}c |
               | Dwell remaining | {{ state_attr(w, 'dwell_remaining_s') | int(0) }} s of {{ states('input_number.amber_soak_min_dwell') | int(0) }} min |
+              {%- endif %}
 
       # --- TELEMETRY ---
       - type: grid
@@ -328,6 +377,16 @@ views:
               - entity: sensor.amber_solar_soak_target_soc
                 name: Soak Target SOC (%)
                 secondary_info: last-changed
+              - entity: sensor.amber_heat_aware_soak_target_soc
+                name: Heat-Aware Soak Target SOC (%)
+                secondary_info: last-changed
+              - entity: sensor.amber_soak_load_history
+                name: Soak Load History (days held)
+                secondary_info: last-updated
+              - entity: sensor.alphaess_total_house_load
+                name: Whole-House Energy Meter (kWh)
+              - entity: weather.forecast_home
+                name: Weather Forecast Source
               - entity: input_boolean.amber_solar_soak_completed_today
                 name: Solar Soak Completed Today
               - type: section
@@ -344,6 +403,8 @@ views:
                 name: Solar PV Generation (W)
               - entity: sensor.alphaess_power_grid
                 name: Grid Power (W)
+              - entity: sun.sun
+                name: Sun (exports are only blocked in daylight)
 
       # --- ACTIVITY LOG ---
       - type: grid
@@ -351,17 +412,21 @@ views:
           - type: heading
             heading: Activity (last 24 h)
             icon: mdi:history
+          # Changes only. The engine automation itself is left out: it runs every few minutes, which
+          # would bury everything else. Its traces list each run.
           - type: logbook
             hours_to_show: 24
             entities:
-              - sensor.amber_engine_decision
               - input_text.amber_active_tier_status
-              - automation.amber_energy_dispatch_optimization_tiered
-              - automation.amber_solar_soak_daily_cycle_manager
               - input_boolean.alphaess_helper_dispatch
               - input_select.alphaess_helper_dispatch_mode
+              - input_number.alphaess_helper_max_feed_to_grid
+              - input_boolean.alphaess_helper_dispatch_pv_switch
+              - binary_sensor.alphaess_inverter_connected
               - input_boolean.amber_solar_soak_completed_today
               - input_boolean.amber_automation_enabled
+              - automation.amber_solar_soak_daily_cycle_manager
+              - automation.amber_dispatch_reset_check
 
   # =========================================================================
   # VIEW 2: SCENARIO SIMULATOR & TESTING RECIPES
@@ -379,7 +444,7 @@ views:
             heading: Testing Recipes
             icon: mdi:flask-outline
           - type: button
-            name: Re-evaluate Automation Now
+            name: Re-evaluate Logic Now
             icon: mdi:play-circle-outline
             grid_options:
               columns: 6
@@ -402,52 +467,149 @@ views:
                 text: Send a full dispatch reset to the inverter?
           - type: markdown
             content: |
-              Temporarily adjust thresholds on the main dashboard's **Rules** and **Tuning** views to force a scenario, press **Re-evaluate**, then check the result on the **Engine Diagnostics** view. Put the thresholds back afterwards.
+              Change the settings under **Scenario Controls** to force a scenario, press **Re-evaluate**, then check the result on the **Engine Diagnostics** view. These are the live settings, and the inverter follows them, so note the old values and put them back afterwards.
 
               ---
 
               #### ☀️ 1. Solar Soak pre-export
-              1. **Rules → Solar Soak & Curtailment:** set **Curtail at or below** to `-100c` and **Pre-export at or above** to `0c`.
-              2. **Tuning → Solar Soak:** set **Forecast weight** to `2.00` (pushes the target SOC down) and make sure **Minimum SOC floor** is below the current SOC.
+              1. **Solar Soak & Curtailment:** set **Curtail at or below** to `-100c` and **Min feed-in to pre-export** to `0c`.
+              2. **Solar Soak Model:** turn **Use heat-aware target** off, set **Solcast forecast weight** to `2.00` (pushes the target SOC down) and make sure **Minimum SOC floor** is below the current SOC.
               3. Check `sensor.amber_negative_export_forecast_12h` is `on` and **Solar Soak Completed Today** is `off`.
               4. Press **Re-evaluate**.
 
               **Expect:** `☀️ Solar Soak Pre-Export Active`, Mode 4. Walk-through row 6 is 🟢.
 
               #### 🛑 2. Curtailment
-              1. **Rules → Solar Soak & Curtailment:** set **Curtail at or below** to `150c` (above the live feed-in).
-              2. Make sure curtailment is on and `sensor.alphaess_battery_full` is `true`.
+              1. **Solar Soak & Curtailment:** set **Curtail at or below** to `50c`, its maximum (live feed-in must be at or below that).
+              2. Make sure curtailment is on, the sun is up and `sensor.alphaess_battery_full` is `true`.
               3. Press **Re-evaluate**.
 
               **Expect:** `🛑 Solar Curtailed`, Mode 5, max feed-to-grid 0. After the battery-full flag drops, row 4 turns 🟡 (held by hysteresis).
 
               #### 📤 3. Export Tier 1
-              1. **Rules → Export Tiers:** set Tier 1 **Min feed-in price** to `0c` and **Min SOC** to `0%`.
+              1. **Export Tiers:** set Tier 1 **Min feed-in price** to `0c` and **Min SOC** to `0%`.
               2. Make sure curtailment and the export hold are not blocking (rows 4–5 not 🟢/🛑).
               3. Press **Re-evaluate**.
 
               **Expect:** `📤 Exporting (Tier 1)`, Mode 4.
 
               #### 📥 4. Import Tier 1
-              1. **Rules → Import Tiers:** set Tier 1 **Max import price** to `500c` and **Max SOC** to `100%` (SOC must be below 98%).
+              1. **Import Tiers:** set Tier 1 **Max import price** to `500c` and **Max SOC** to `100%` (SOC must be below 98%).
               2. Make sure the import hold is off or not armed.
               3. Press **Re-evaluate**.
 
               **Expect:** `📥 Importing (Tier 1)`, Mode 6.
 
               #### 🔮 5. Predictive export hold
-              1. **Rules → Predictive Holds:** turn the export hold on, set **Hold if 12h max is at or above** to `0c` and **Release if live is above** to `2000c`.
+              1. **Predictive Holds:** turn the export hold on, set **Hold if 12h max is at or above** to `0c` and **Release at or above live price** to `2000c`.
               2. Make sure an export tier or Solar Soak meets entry (🔵 or 🟢 in the walk-through).
               3. Press **Re-evaluate**.
 
               **Expect:** `🛑 Holding Exports (Spike Forecasted!)`. The held rules show 🟠.
 
               #### 🛡️ 6. Export SOC guard
-              1. Enable an export tier with a `0c` price and a min SOC below the current SOC.
-              2. **Tuning → Safeguards:** set **Export SOC guard** to `50%` (above the current SOC).
+              1. With SOC at or below 50%, enable an export tier with a `0c` price and a min SOC below the current SOC.
+              2. **Hysteresis & Safeguards:** set **Export SOC guard** to `50%` (above the current SOC).
               3. Press **Re-evaluate**.
 
               **Expect:** `🛑 Export Blocked (SOC Guard Active)`. Row 7 is 🛑.
+
+      # --- SCENARIO CONTROLS: the same settings and labels as the main dashboard ---
+      - type: grid
+        cards:
+          - type: heading
+            heading: Scenario Controls
+            icon: mdi:tune
+          - type: entities
+            entities:
+              - type: section
+                label: Export Tiers
+              - entity: input_boolean.amber_export_tier_1_enabled
+                name: Tier 1 enabled
+              - entity: input_number.amber_export_soc_1
+                name: Tier 1 min SOC (%)
+              - entity: input_number.amber_export_price_1
+                name: Tier 1 min feed-in price (c/kWh)
+              - entity: input_boolean.amber_export_tier_2_enabled
+                name: Tier 2 enabled
+              - entity: input_number.amber_export_soc_2
+                name: Tier 2 min SOC (%)
+              - entity: input_number.amber_export_price_2
+                name: Tier 2 min feed-in price (c/kWh)
+              - entity: input_boolean.amber_export_tier_3_enabled
+                name: Tier 3 enabled
+              - entity: input_number.amber_export_soc_3
+                name: Tier 3 min SOC (%)
+              - entity: input_number.amber_export_price_3
+                name: Tier 3 min feed-in price (c/kWh)
+              - type: section
+                label: Import Tiers
+              - entity: input_boolean.amber_negative_import_enabled
+                name: Negative import enabled
+              - entity: input_number.amber_negative_import_price_threshold
+                name: Negative import max price (c/kWh)
+              - entity: input_boolean.amber_import_tier_1_enabled
+                name: Tier 1 enabled
+              - entity: input_number.amber_import_soc_1
+                name: Tier 1 max SOC (%)
+              - entity: input_number.amber_import_price_1
+                name: Tier 1 max import price (c/kWh)
+              - entity: input_boolean.amber_import_tier_2_enabled
+                name: Tier 2 enabled
+              - entity: input_number.amber_import_soc_2
+                name: Tier 2 max SOC (%)
+              - entity: input_number.amber_import_price_2
+                name: Tier 2 max import price (c/kWh)
+              - type: section
+                label: Solar Soak & Curtailment
+              - entity: input_boolean.amber_solar_soak_enabled
+                name: Solar soak enabled
+              - entity: input_number.amber_soak_min_pre_export_price
+                name: Min feed-in to pre-export (c/kWh)
+              - entity: input_boolean.amber_solar_soak_completed_today
+                name: Solar soak completed today
+              - entity: input_boolean.amber_curtailment_enabled
+                name: Curtailment enabled
+              - entity: input_number.amber_curtailment_price_threshold
+                name: Curtail at or below (c/kWh)
+              - entity: input_number.amber_negative_feed_in_min_soc
+                name: Block negative feed-in from SOC (%)
+              - type: section
+                label: Predictive Holds
+              - entity: input_boolean.amber_predictive_export_hold
+                name: Export hold enabled
+              - entity: input_number.amber_export_forecast_threshold
+                name: Hold if 12h max is at or above (c)
+              - entity: input_number.amber_export_absolute_override
+                name: Release at or above live price (c)
+              - entity: input_boolean.amber_predictive_import_hold
+                name: Import hold enabled
+              - entity: input_number.amber_import_forecast_threshold
+                name: Hold if 12h min is at or below (c)
+              - entity: input_number.amber_import_absolute_override
+                name: Release at or below live price (c)
+              - type: section
+                label: Solar Soak Model
+              - entity: input_number.amber_battery_capacity
+                name: Usable battery capacity (kWh)
+              - entity: input_number.amber_soak_max_target_soc
+                name: Max SOC to fill to from solar (%)
+              - entity: input_number.amber_soak_min_soc
+                name: Minimum SOC floor (%)
+              - entity: input_number.amber_soak_forecast_weight
+                name: Solcast forecast weight (×, standard only)
+              - entity: input_number.amber_inverter_power
+                name: Inverter discharge power (kW)
+              - entity: input_boolean.amber_soak_heat_aware_enabled
+                name: Use heat-aware target
+              - type: section
+                label: Hysteresis & Safeguards
+              - entity: input_number.amber_price_hysteresis
+                name: Price buffer (c/kWh)
+              - entity: input_number.amber_soc_hysteresis
+                name: SOC buffer (%)
+              - entity: input_number.amber_export_min_soc_guard
+                name: Export SOC guard (%)
 
       # --- DIRECT MODBUS HARDWARE OVERRIDE ---
       - type: grid

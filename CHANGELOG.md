@@ -7,17 +7,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Heat-aware soak target (`sensor.amber_heat_aware_soak_target_soc`), shown beside the standard target. It uses Solcast's main forecast up to a daily cap, whole-house load adjusted for the forecast maximum temperature, and the load still to come overnight. The engine only uses it when `input_boolean.amber_soak_heat_aware_enabled` is on (off by default), and goes back to the standard target if an input is missing
+- `input_number.amber_soak_heat_load_rate`, `input_number.amber_soak_heat_threshold` and `input_number.amber_soak_solar_cap` to tune it. They need setting once after installing (1.5 kWh/°C and 30°C suggested, and your best recent clear day for the cap)
+- `sensor.amber_soak_load_history`: the last 14 days of whole-house day and night energy with the forecast maximum temperature
+- `method` and `heat_aware_status` attributes on `sensor.amber_solar_soak_target_soc`
+- New optional prerequisites: `weather.forecast_home` and `sensor.alphaess_total_house_load`
 - `input_number.amber_soak_min_dwell`: minimum time (minutes) the solar soak pre-export window holds on or off before it may switch again
 - Pre-export window diagnostics on `sensor.amber_negative_export_forecast_12h` (`clearing_price`, `needed_min`, `qualifying_min`, `selected_intervals`, `cutoff`, `time_pressure`, `eligible`, `dwell_remaining_s`), shown in the debug dashboard's Solar Soak Inspector and the solar soak card
 - `soak_clearing_price` and `neg_feed_in_block` in the engine event and `sensor.amber_engine_decision` inputs
+- `amber_dispatch_reset_check` automation: 30 seconds after a dispatch ends it reads `sensor.alphaess_dispatch_start` and sends a second reset only if the inverter is still dispatching. New prerequisite entity: `sensor.alphaess_dispatch_start`
+- Overview: Amber's forecast on the price chart (last 8 hours, next 16 hours), a warning when Amber prices are unavailable, a note while exports are blocked by a negative feed-in price, and the time of the last engine run
+- Debug dashboard: dispatch state read back from the inverter, export limit and PV switch changes in the activity log, and all rule settings beside the simulator recipes
+- `input_number.amber_negative_feed_in_min_soc`: exports are only blocked for a negative feed-in price at or above this battery SOC, released below it by the SOC hysteresis. It starts at 0 (any SOC); set it to 85 after installing
+- `daylight` in the engine event and `sensor.amber_engine_decision` inputs, and a sunrise/sunset trigger on the engine
+- `icon` on each rule in `sensor.amber_engine_decision`, so the dashboards no longer keep their own copies of the markers
 
 ### Changed
 - Solar soak sells in the highest-priced intervals before the cutoff instead of one contiguous best-average window, which could run past an evening tariff step (e.g. a 21:00 drop below the minimum price) and stop well short of the target. It enters at the clearing price, exits below clearing − price hysteresis, and holds each state for the minimum dwell. The sensor is now trigger-based (same entity ID)
 - Negative import only starts while the battery is below 98% SOC and ends once it is full, so it no longer alternates with curtailment (and toggles PV) when the battery is already full
-- The grid export limit is also set to 0 during negative import and whenever feed-in is negative (held until feed-in reaches the price hysteresis), not only while curtailed
+- The grid export limit is also set to 0 during negative import and in daylight while feed-in is negative and SOC is at or above the new minimum (held until feed-in reaches the price hysteresis), not only while curtailed
+- Curtailment only runs in daylight. It no longer starts after dark, and it ends at sunset
 - Notifications are only sent when the inverter's mode, PV switch or curtailment changes (plus inverter offline/reconnect and the master switch), not for transitions such as Export Tier 1 → Solar Soak
+- Fewer Modbus writes: returning to Normal sends one reset instead of two identical ones, and the export limit is no longer changed for a negative feed-in price after sunset
+- Fewer engine runs: the 12-hour forecast sensors only trigger the engine while a predictive hold is on. They now update when Amber does (and every 15 minutes) instead of every minute, and are unavailable rather than 0c when there is no forecast
+- The pre-export window sensor's once-a-minute update is skipped while solar soak is off or done for the day
+- Engine rewritten with one lookup table each for status texts and inverter modes and one loop for the tiers. Thresholds, priorities and hysteresis are unchanged. The event payload now groups rule results under `active` and `entry`, and the `*_raw` variables are now `*_entry`
+- The daily solar soak reset runs at 16:05:05 instead of 16:00, after the new target is calculated, so a new cycle never starts on the previous day's target
+- The engine keeps its last 20 traces instead of 5
+- Overview prices use orange for import and blue for feed-in, which stay distinct for colour-blind readers. Rule tiles use the same colours, with export rules on the left and import rules on the right
+- The dashboard power flow card uses the card's current option names (`base_decimals`, `kilo_decimals`)
+- The debug activity log no longer lists every engine run, only what changed
+- The package uses current automation syntax and needs Home Assistant 2024.12 or later
 
 ### Fixed
+- A missing Amber price was read as 0c, which could start grid charging or stop curtailment. Rules that need a missing price now don't run, and an export block that is already on is kept
+- The export limit could stay at 0 after the master switch was turned off
+- Prices are rounded to 0.01c, so a price of exactly 7c now meets a 7c threshold
+- False ⚠️ on Negative Import in the priority walk-through while the inverter was offline
+- Simulator recipes named settings that had been renamed, and the curtailment recipe asked for a value above the setting's maximum
 - Dashboard power flow card read battery charging as discharging (`invert_state: true` on `sensor.alphaess_power_battery`, which is already negative when charging), so the home figure showed grid import plus charge power instead of the real house load
 
 ## [1.4.0] - 2026-10-22
