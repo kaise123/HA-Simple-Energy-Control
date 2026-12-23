@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-23
+
 ### Added
 - Heat-aware soak target (`sensor.amber_heat_aware_soak_target_soc`), shown beside the standard target. It uses Solcast's main forecast up to a daily cap, whole-house load adjusted for the forecast maximum temperature, and the load still to come overnight. The engine only uses it when `input_boolean.amber_soak_heat_aware_enabled` is on (off by default), and goes back to the standard target if an input is missing
 - `input_number.amber_soak_heat_load_rate`, `input_number.amber_soak_heat_threshold` and `input_number.amber_soak_solar_cap` to tune it. They need setting once after installing (1.5 kWh/°C and 30°C suggested, and your best recent clear day for the cap)
